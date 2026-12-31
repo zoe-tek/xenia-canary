@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include "xenia/opencombas_match.h"
 #include "xenia/opencombas_trial.h"
 #include "xenia/base/cvar.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
@@ -20,6 +21,8 @@
 #include "xenia/kernel/xtimer.h"
 #include "xenia/xbox.h"
 
+DEFINE_bool(opencombas_quick_match_return, true,
+            "Reduce two fixed waits after a completed Chromehounds match.", "GPU");
 DEFINE_bool(opencombas_quick_trial_exit, true,
             "Shorten two fixed Chromehounds sleeps after holding Back to end a garage trial.",
             "GPU");
@@ -473,11 +476,17 @@ uint32_t KeDelayExecutionThread(uint32_t processor_mode, uint32_t alertable,
            oc::TrialExit::Millis() - oc::trial_exit.armed.load());
   }
   if (delay == uint64_t(-2000000LL) && ctx && uint32_t(ctx->lr) == 0x823A2268u &&
-      thread->main_thread() && cvars::opencombas_quick_trial_exit &&
-      kernel_state()->title_id() == 0x534507D4u && oc::trial_exit.Consume()) {
-    delay = uint64_t(-160000LL);
-    XELOGI("CH trial return delay {} of 2: 200ms -> 16ms",
-           oc::trial_exit.used.load());
+      thread->main_thread() && kernel_state()->title_id() == 0x534507D4u) {
+    if (cvars::opencombas_quick_trial_exit && oc::trial_exit.Consume()) {
+      delay = uint64_t(-160000LL);
+      XELOGI("CH trial return delay {} of 2: 200ms -> 16ms",
+             oc::trial_exit.used.load());
+    } else if (cvars::opencombas_quick_match_return &&
+               oc::match.Consume(oc::MatchState::Now())) {
+      delay = uint64_t(-500000LL);
+      XELOGI("CH match return delay {} of 2: 200ms -> 50ms",
+             oc::match.delays.load());
+    }
   }
   X_STATUS result = thread->Delay(processor_mode, alertable, delay);
 

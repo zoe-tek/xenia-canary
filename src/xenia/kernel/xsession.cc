@@ -13,6 +13,7 @@
 #include <ranges>
 #include <thread>
 
+#include "xenia/opencombas_match.h"
 #include "xenia/base/logging.h"
 #include "xenia/emulator.h"
 #include "xenia/kernel/XLiveAPI.h"
@@ -176,6 +177,11 @@ X_RESULT XSession::CreateSession(uint32_t user_index, uint8_t public_slots,
   local_details_.SessionMembers_ptr = 0;
 
   state_ |= STATE_FLAGS_CREATED;
+  if (kernel_state()->title_id() == 0x534507D4u &&
+      (flags & GROUP_GAME) == GROUP_GAME) {
+    oc::match.Open(handle());
+    XELOGI("CH deployment lobby opened");
+  }
 
   return X_ERROR_SUCCESS;
 }
@@ -300,6 +306,14 @@ X_RESULT XSession::DeleteSession(XGI_SESSION_STATE* state) {
   // Multiple sessions cause issues
   // XLiveAPI::systemlink_id = session_id_;
 
+  if (kernel_state()->title_id() == 0x534507D4u) {
+    oc::match.Close(handle());
+    if (local_details_.eState == XSESSION_STATE::REPORTING &&
+        (uint32_t(local_details_.Flags) & GROUP_GAME) == GROUP_GAME) {
+      oc::match.Returned(oc::MatchState::Now());
+      XELOGI("CH match session deleted after reporting");
+    }
+  }
   local_details_.eState = XSESSION_STATE::DELETED;
   // local_details_.sessionInfo.sessionID = XNKID{};
   return X_ERROR_SUCCESS;
@@ -979,6 +993,10 @@ X_RESULT XSession::FlushStats() {
 }
 
 X_RESULT XSession::StartSession(XGI_SESSION_STATE* state) {
+  if (kernel_state()->title_id() == 0x534507D4u) {
+    oc::match.Close(handle());
+    oc::match.return_until = 0;
+  }
   local_details_.eState = XSESSION_STATE::INGAME;
 
   return X_ERROR_SUCCESS;

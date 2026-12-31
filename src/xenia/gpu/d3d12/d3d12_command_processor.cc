@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include "xenia/opencombas_match.h"
 #include "xenia/opencombas_stats.h"
 #include "xenia/gpu/d3d12/d3d12_command_processor.h"
 #include <chrono>
@@ -36,6 +37,8 @@
 DEFINE_bool(opencombas_garage_snapshots, true,
             "Keep large native garage resolve snapshots on the GPU until a guest read.", "D3D12");
 
+DEFINE_bool(opencombas_native_lobby, true,
+            "Use native surfaces during Ultra multiplayer deployment.", "D3D12");
 DEFINE_bool(opencombas_native_garage, true,
             "Render Chromehounds garage surfaces up to 1920 wide at native resolution on Ultra.", "D3D12");
 DEFINE_bool(opencombas_effect_vrs, true,
@@ -3975,14 +3978,15 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
 
   if (is_opening_frame) {
     frame_open_ = true;
-    const bool garage = cvars::opencombas_native_garage &&
-        oc::active.load() && oc::garage_map.load() &&
+    const bool lobby = cvars::opencombas_native_lobby && oc::match.lobby.load();
+    const bool garage = oc::active.load() &&
+        (lobby || (cvars::opencombas_native_garage && oc::garage_map.load())) &&
         render_target_cache_->GetPath() == RenderTargetCache::Path::kHostRenderTargets &&
         texture_cache_->draw_resolution_scale_x() == 3 &&
         texture_cache_->draw_resolution_scale_y() == 3;
     render_target_cache_->SetGarageNative(garage);
     if (oc::garage_native.exchange(garage) != garage) {
-      XELOGI("CH garage native={} frame={}", garage, frame_current_);
+      XELOGI("CH garage native={} frame={} lobby={}", garage, frame_current_, lobby);
     }
 
     if ((frame_current_ % 120 == 0 || !garage) && garage_snapshots_) {

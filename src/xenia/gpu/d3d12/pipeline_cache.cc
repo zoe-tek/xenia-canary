@@ -8,6 +8,7 @@
  */
 
 #include <chrono>
+#include "xenia/opencombas_match.h"
 #include "xenia/opencombas_stats.h"
 #include <unordered_set>
 #include "xenia/gpu/d3d12/pipeline_cache.h"
@@ -44,6 +45,8 @@
 #include "third_party/fmt/include/fmt/xchar.h"
 
 DECLARE_bool(d3d12_chromehounds_wait_for_shaders);
+DEFINE_bool(opencombas_combat_prewarm, true,
+            "Prepare Chromehounds combat sample-count variants.", "D3D12");
 DEFINE_bool(opencombas_parallel_pipelines, false,
             "Compile Chromehounds graphics pipelines while recording draws. "
             "Require the final pipeline before replaying each draw.", "D3D12");
@@ -264,6 +267,7 @@ void PipelineCache::InitializeShaderStorage(
   oc::cached = oc::completed = oc::failures = 0;
   oc::waits = 0;
   oc::wait_us = 0;
+  oc::match.Reset();
   oc::garage_map = oc::garage_native = false;
   oc::effect_draws = oc::coarse_draws = 0;
   oc::shaders = uint32_t(shaders_.size());
@@ -318,7 +322,7 @@ void PipelineCache::InitializeShaderStorage(
     // Never write speculative descriptions to the on-disk shader cache.
     if (title_id == 0x534507D4u && blocking && !edram_rov_used) {
       const size_t count = pipeline_stored_descriptions.size();
-      size_t effects = 0;
+      size_t effects = 0, combat_variants = 0;
       std::unordered_set<uint64_t> known;
       for (const auto& p : pipeline_stored_descriptions) {
         known.insert(p.description_hash);
@@ -327,6 +331,23 @@ void PipelineCache::InitializeShaderStorage(
         auto alt = pipeline_stored_descriptions[i];
         auto& desc = alt.description;
         auto& rt = desc.render_targets[0];
+        // Observed combat PSOs differ from cached 2x MSAA draws only in
+        // sample count. Preserve translations, blend, depth and raster state.
+        if (cvars::opencombas_combat_prewarm && combat_variants < 24 &&
+            rt.used && desc.depth_write && !desc.resolution_scale_native &&
+            desc.host_msaa_samples == xenos::MsaaSamples::k2X &&
+            (desc.pixel_shader_hash == 0xA08A02A7A4D181F2ull ||
+             desc.pixel_shader_hash == 0xB061DB261AA5E133ull ||
+             desc.pixel_shader_hash == 0x0C253DA947E44AEAull ||
+             desc.pixel_shader_hash == 0x78B87C11EEBD5F3Dull)) {
+          desc.host_msaa_samples = xenos::MsaaSamples::k1X;
+          alt.description_hash = XXH3_64bits(&desc, sizeof(desc));
+          if (known.insert(alt.description_hash).second) {
+            pipeline_stored_descriptions.push_back(alt);
+            ++combat_variants;
+          }
+          continue;
+        }
         if (!oc::RocketEffect(desc.pixel_shader_hash) || !rt.used ||
             rt.src_blend != PipelineBlendFactor::kSrcAlpha ||
             rt.dest_blend != PipelineBlendFactor::kOne ||
@@ -340,8 +361,9 @@ void PipelineCache::InitializeShaderStorage(
           pipeline_stored_descriptions.push_back(alt);
         }
       }
-      XELOGI("CH effect warm-up cached={} extra={}", effects,
-             pipeline_stored_descriptions.size() - count);
+      XELOGI("CH effect warm-up cached={} extra={} combat_variants={}", effects,
+             pipeline_stored_descriptions.size() - count - combat_variants,
+             combat_variants);
       std::stable_partition(pipeline_stored_descriptions.begin(),
                             pipeline_stored_descriptions.end(),
                             [](const auto& p) {
