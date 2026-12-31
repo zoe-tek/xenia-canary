@@ -12,9 +12,8 @@
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/kernel/util/net_utils.h"
-
-// TODO(Adrian): This should be moved to XConfig once supported.
-DEFINE_string(mac_address, "", "Console MAC address. (Do not touch!)", "Live");
+#include "xenia/kernel/util/shim_utils.h"
+#include "xenia/kernel/xconfig.h"
 
 namespace xe {
 namespace kernel {
@@ -148,14 +147,14 @@ uint64_t GetLocalMachineId(const MacAddress mac_address) {
   return GetMachineId(mac_address.to_uint64());
 }
 
-void CreateConsoleMacAddress() {
-  if (cvars::mac_address.empty()) {
-    const MacAddress mac_address = GenerateMacAddress();
-    OVERRIDE_string(mac_address, mac_address.to_string());
-  }
-}
+MacAddress GetConsoleMacAddress() {
+  uint8_t mac_address[MacAddress::MacAddressSize] = {};
 
-MacAddress GetConsoleMacAddress() { return MacAddress(cvars::mac_address); }
+  kernel_state()->xconfig()->ReadSetting(
+      XCONFIG_SECURED_CATEGORY, XCONFIG_SECURED_MAC_ADDRESS, &mac_address);
+
+  return MacAddress(mac_address);
+}
 
 MacAddress GenerateMacAddress() {
   uint8_t mac_address[MacAddress::MacAddressSize] = {};

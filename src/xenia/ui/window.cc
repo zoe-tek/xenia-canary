@@ -9,15 +9,29 @@
 
 #include "xenia/ui/window.h"
 
+#include <algorithm>
+
 #include "third_party/imgui/imgui.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/clock.h"
 #include "xenia/base/logging.h"
 #include "xenia/ui/imgui_drawer.h"
 #include "xenia/ui/presenter.h"
+#include "xenia/ui/ui_factory.h"
+
+DEFINE_int32(window_size_x, 1280, "Xenia window width", "UI");
+DEFINE_int32(window_size_y, 720, "Xenia window height", "UI");
 
 namespace xe {
 namespace ui {
+
+std::unique_ptr<Window> Window::Create(WindowedAppContext& app_context,
+                                       const std::string_view title,
+                                       uint32_t desired_logical_width,
+                                       uint32_t desired_logical_height) {
+  return UIFactory::Get().MakeWindow(app_context, title, desired_logical_width,
+                                     desired_logical_height);
+}
 
 Window::Window(WindowedAppContext& app_context, const std::string_view title,
                uint32_t desired_logical_width, uint32_t desired_logical_height)
@@ -54,7 +68,7 @@ Window::~Window() {
 void Window::AddListener(WindowListener* listener) {
   assert_not_null(listener);
   // Check if already added.
-  if (std::find(listeners_.cbegin(), listeners_.cend(), listener) !=
+  if (std::ranges::find(std::as_const(listeners_), listener) !=
       listeners_.cend()) {
     return;
   }
@@ -63,7 +77,7 @@ void Window::AddListener(WindowListener* listener) {
 
 void Window::RemoveListener(WindowListener* listener) {
   assert_not_null(listener);
-  auto it = std::find(listeners_.cbegin(), listeners_.cend(), listener);
+  auto it = std::ranges::find(std::as_const(listeners_), listener);
   if (it == listeners_.cend()) {
     return;
   }
@@ -242,6 +256,7 @@ void Window::SetFullscreen(bool new_fullscreen) {
   if (!CanApplyState()) {
     return;
   }
+
   WindowDestructionReceiver destruction_receiver(this);
   ApplyNewFullscreen();
   if (destruction_receiver.IsWindowDestroyedOrStateInapplicable()) {
@@ -497,8 +512,39 @@ void Window::OnUsbDeviceChanged(
       destruction_receiver);
 }
 
+void Window::SetDesiredLogicalSize(uint32_t new_desired_logical_width,
+                                   uint32_t new_desired_logical_height) {
+  if (desired_logical_width_ == new_desired_logical_width &&
+      desired_logical_height_ == new_desired_logical_height) {
+    return;
+  }
+
+  desired_logical_width_ = new_desired_logical_width;
+  desired_logical_height_ = new_desired_logical_height;
+
+  if (!CanApplyState()) {
+    return;
+  }
+
+  WindowDestructionReceiver destruction_receiver(this);
+  ApplyNewDesiredLogicalSize();
+
+  if (destruction_receiver.IsWindowDestroyedOrStateInapplicable()) {
+    return;
+  }
+}
+
+void Window::ResetLogicalSizeToDefault() {
+  ACCESS_CVar(window_size_x).ResetConfigValueToDefault();
+  ACCESS_CVar(window_size_y).ResetConfigValueToDefault();
+
+  SetDesiredLogicalSize(uint32_t(std::max(cvars::window_size_x, 1)),
+                        uint32_t(std::max(cvars::window_size_y, 1)));
+}
+
 bool Window::OnActualSizeUpdate(
     uint32_t new_physical_width, uint32_t new_physical_height,
+    WindowResizeAction cause_action,
     WindowDestructionReceiver& destruction_receiver) {
   if (actual_physical_width_ == new_physical_width &&
       actual_physical_height_ == new_physical_height) {
@@ -508,6 +554,13 @@ bool Window::OnActualSizeUpdate(
   actual_physical_height_ = new_physical_height;
   // The listeners may reference the presenter, update the presenter first.
   if (presenter_surface_) {
+    // Update variable only if window isn't in fullscreen mode.
+    if (!fullscreen_ && cause_action == WindowResizeAction::kManual) {
+      // Write new window size only if we know that window is present.
+      OVERRIDE_int32(window_size_x, SizeToLogical(new_physical_width));
+      OVERRIDE_int32(window_size_y, SizeToLogical(new_physical_height));
+    }
+
     presenter_->OnSurfaceResizeFromUIThread();
   }
   UISetupEvent e(this);
@@ -608,6 +661,16 @@ void Window::OnMouseDown(MouseEvent& e,
   if (destruction_receiver.IsWindowDestroyed()) {
     return;
   }
+}
+
+void Window::OnMouseDoubleClick(
+    MouseEvent& e, WindowDestructionReceiver& destruction_receiver) {
+  PropagateEventThroughInputListeners(
+      [&e](auto listener) {
+        listener->OnMouseDoubleClick(e);
+        return e.is_handled();
+      },
+      destruction_receiver);
 }
 
 void Window::OnMouseMove(MouseEvent& e,

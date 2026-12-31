@@ -23,10 +23,11 @@ namespace xam {
 #pragma pack(push, 4)
 struct X_XAMACCOUNTINFO {
   enum AccountReservedFlags {
+    kVersionMask = 0x000000FF,
     kPasswordProtected = 0x10000000,
     kLiveEnabled = 0x20000000,
     kRecovering = 0x40000000,
-    kVersionMask = 0x000000FF
+    KPartialProfile = 0x80000000
   };
 
   enum AccountUserFlags {
@@ -37,6 +38,12 @@ struct X_XAMACCOUNTINFO {
     kLanguageMask = 0x3E000000,
 
     kParentalControlEnabled = 0x1000000,
+  };
+
+  enum AccountXboxLiveServiceProvider {
+    LiveDisabled = 0,
+    ProductionNet = 0x50524F44,
+    PartnerNet = 0x50415254
   };
 
   enum AccountSubscriptionTier {
@@ -98,6 +105,10 @@ struct X_XAMACCOUNTINFO {
     return static_cast<XLanguage>((cached_user_flags & kLanguageMask) >> 25);
   }
 
+  AccountXboxLiveServiceProvider GetXboxLiveServiceProvider() const {
+    return static_cast<AccountXboxLiveServiceProvider>(network_id.get());
+  }
+
   std::string GetGamertagString() const {
     return xe::to_utf8(xe::string_util::read_u16string_and_swap(gamertag));
   }
@@ -129,6 +140,11 @@ struct X_XAMACCOUNTINFO {
     cached_user_flags =
         cached_user_flags |
         (static_cast<uint32_t>(sub_tier) << 20) & kSubscriptionTierMask;
+  }
+
+  void SetXboxLiveServiceProvider(
+      AccountXboxLiveServiceProvider service_provider) {
+    network_id = static_cast<uint32_t>(service_provider);
   }
 };
 static_assert_size(X_XAMACCOUNTINFO, 0x17C);
@@ -377,6 +393,19 @@ struct X_STATS_DETAILS {
   xe::be<uint16_t> stats[kStatsMaxAmount];
 };
 static_assert_size(X_STATS_DETAILS, 8 + kStatsMaxAmount * 2);
+
+constexpr uint32_t MAX_LAUNCH_DATA_SIZE = 0x3FC;
+
+enum LoaderLaunchFlags : uint32_t {
+  GetSystemVersion = 0x00000040,  // XamUpdateGetCurrentSystemVersion
+  GetVersionFromExecutionId = 0x00010000,
+};
+
+struct X_TASK_ARGS {
+  be<uint32_t> flags;
+  be<uint32_t> value2;
+};
+static_assert_size(X_TASK_ARGS, 0x8);
 
 }  // namespace xam
 }  // namespace kernel

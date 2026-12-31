@@ -8,6 +8,10 @@
  */
 
 #include "xenia/app/profile_dialogs.h"
+
+#include <algorithm>
+#include <cfloat>
+
 #include "xenia/app/emulator_window.h"
 #include "xenia/base/png_utils.h"
 #include "xenia/base/system.h"
@@ -17,6 +21,7 @@
 #include "xenia/ui/file_picker.h"
 #include "xenia/ui/imgui_host_notification.h"
 
+#include <xenia/vfs/devices/host_path_entry.h>
 #include "xenia/kernel/xam/ui/create_profile_ui.h"
 #include "xenia/kernel/xam/ui/gamercard_ui.h"
 #include "xenia/kernel/xam/ui/signin_ui.h"
@@ -36,10 +41,8 @@ void NoProfileDialog::OnDraw(ImGuiIO& io) {
     return;
   }
 
-  const auto window_position =
-      ImVec2(GetIO().DisplaySize.x * 0.35f, GetIO().DisplaySize.y * 0.4f);
-
-  ImGui::SetNextWindowPos(window_position, ImGuiCond_FirstUseEver);
+  ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(),
+                          ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
   ImGui::SetNextWindowBgAlpha(1.0f);
 
   bool dialog_open = true;
@@ -99,17 +102,16 @@ void ProfileConfigDialog::LoadProfileIcon() {
     return;
   }
 
-  for (uint8_t user_index = 0; user_index < XUserMaxUserCount; user_index++) {
-    const auto profile = emulator_window_->emulator()
-                             ->kernel_state()
-                             ->xam_state()
-                             ->profile_manager()
-                             ->GetProfile(user_index);
+  const auto profile_manager = emulator_window_->emulator()
+                                   ->kernel_state()
+                                   ->xam_state()
+                                   ->profile_manager();
+  if (!profile_manager) {
+    return;
+  }
 
-    if (!profile) {
-      continue;
-    }
-    LoadProfileIcon(profile->xuid());
+  for (const auto& [xuid, account] : *profile_manager->GetAccounts()) {
+    LoadProfileIcon(xuid);
   }
 }
 
@@ -132,33 +134,32 @@ void ProfileConfigDialog::LoadProfileIcon(const uint64_t xuid) {
     return;
   }
 
-  const auto profile = profile_manager->GetProfile(xuid);
-
-  if (!profile) {
-    if (profile_icon_.contains(xuid)) {
-      profile_icon_[xuid].release();
-    }
-
-    if (profile_gamerpic_key_.contains(xuid)) {
-      profile_gamerpic_key_.erase(xuid);
-    }
-    return;
-  }
-
   const auto gamerpic_key = user_tracker->GetUserGamerpicSetting(xuid);
 
   if (gamerpic_key.has_value()) {
     profile_gamerpic_key_[xuid] = gamerpic_key.value();
+  } else {
+    profile_gamerpic_key_.erase(xuid);
   }
 
   const auto profile_icon =
-      profile->GetProfileIcon(kernel::xam::XTileType::kGamerTile);
-  if (profile_icon.empty()) {
-    return;
+      profile_manager->GetAccountIcon(xuid, kernel::xam::XTileType::kGamerTile);
+
+  if (auto& current_icon = profile_icon_[xuid]; current_icon) {
+    released_icons_.push_back(std::move(current_icon));
   }
 
-  profile_icon_[xuid].release();
-  profile_icon_[xuid] = imgui_drawer()->LoadImGuiIcon(profile_icon);
+  profile_icon_[xuid] = profile_icon.empty()
+                            ? nullptr
+                            : imgui_drawer()->LoadImGuiIcon(profile_icon);
+}
+
+void ProfileConfigDialog::LoadSignedInProfilesCount() {
+  signed_in_profiles_count_ = emulator_window_->emulator()
+                                  ->kernel_state()
+                                  ->xam_state()
+                                  ->profile_manager()
+                                  ->SignedInProfilesCount();
 }
 
 void ProfileConfigDialog::OnDraw(ImGuiIO& io) {
@@ -175,6 +176,14 @@ void ProfileConfigDialog::OnDraw(ImGuiIO& io) {
   if (!profile_manager) {
     return;
   }
+
+  // Previous frame is already rendered, so these aren't referenced anymore.
+  released_icons_.clear();
+
+  for (const uint64_t xuid : *pending_icon_reloads_) {
+    LoadProfileIcon(xuid);
+  }
+  pending_icon_reloads_->clear();
 
   auto profiles = profile_manager->GetAccounts();
 
@@ -210,6 +219,29 @@ void ProfileConfigDialog::OnDraw(ImGuiIO& io) {
       ImVec2(ImGui::GetWindowPos().x + ImGui::GetWindowSize().x + 20.f,
              ImGui::GetWindowPos().y);
 
+  // Load profile icon for profiles created while dialog is rendering.
+  if (signed_in_profiles_count_ != profile_manager->SignedInProfilesCount()) {
+    LoadProfileIcon();
+    signed_in_profiles_count_ = profile_manager->SignedInProfilesCount();
+  }
+
+  // Scroll instead of running off the window, keeping Create Profile visible.
+  const ImGuiViewport* viewport = ImGui::GetMainViewport();
+  const ImGuiStyle& style = ImGui::GetStyle();
+  const float reserved_height = style.ItemSpacing.y * 2.0f +
+                                ImGui::GetFrameHeightWithSpacing() +
+                                style.WindowPadding.y;
+  const float max_list_height =
+      std::max(viewport->WorkPos.y + viewport->WorkSize.y -
+                   ImGui::GetCursorScreenPos().y - reserved_height,
+               ui::default_image_icon_size.y * 1.5f);
+  ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f),
+                                      ImVec2(FLT_MAX, max_list_height));
+  ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, ImGui::GetFontSize() * 0.8f);
+  ImGui::BeginChild("##ProfileList", ImVec2(0.0f, 0.0f),
+                    ImGuiChildFlags_AutoResizeX | ImGuiChildFlags_AutoResizeY);
+  ImGui::PopStyleVar();
+
   for (auto& [xuid, account] : *profiles) {
     ImGui::PushID(fmt::format("{:016X}", xuid).c_str());
 
@@ -243,21 +275,22 @@ void ProfileConfigDialog::OnDraw(ImGuiIO& io) {
       }
     }
 
-    const auto profile_icon = profile_icon_.find(xuid) != profile_icon_.cend()
-                                  ? profile_icon_[xuid].get()
-                                  : nullptr;
+    // Profile might be created after dialog was opened.
+    if (!profile_icon_.contains(xuid)) {
+      LoadProfileIcon(xuid);
+    }
+
+    const auto profile_icon = profile_icon_[xuid].get();
 
     auto context_menu_fun = [=, this]() -> bool {
       if (ImGui::BeginPopupContextItem("Profile Menu")) {
         //*selected_xuid = xuid;
         if (user_index == XUserIndexAny) {
+          ImGui::BeginDisabled(!profile_manager->IsAnyProfileSlotFree());
+
           if (ImGui::MenuItem("Login")) {
             profile_manager->Login(xuid);
-            if (!profile_manager->GetProfile(xuid)
-                     ->GetProfileIcon(kernel::xam::XTileType::kGamerTile)
-                     .empty()) {
-              LoadProfileIcon(xuid);
-            }
+            LoadProfileIcon(xuid);
           }
           if (ImGui::BeginMenu("Login to slot:")) {
             for (uint8_t i = 1; i <= XUserMaxUserCount; i++) {
@@ -281,6 +314,7 @@ void ProfileConfigDialog::OnDraw(ImGuiIO& io) {
             }
             ImGui::EndMenu();
           }
+          ImGui::EndDisabled();
         } else {
           if (ImGui::MenuItem("Logout")) {
             profile_manager->Logout(user_index);
@@ -289,9 +323,19 @@ void ProfileConfigDialog::OnDraw(ImGuiIO& io) {
         }
 
         if (ImGui::MenuItem("Modify")) {
+          // Gamercard might outlive this dialog, so don't capture this.
+          auto on_icon_change = [pending_icon_reloads =
+                                     std::weak_ptr(pending_icon_reloads_),
+                                 xuid]() {
+            if (const auto pending = pending_icon_reloads.lock()) {
+              pending->insert(xuid);
+            }
+          };
+
           new kernel::xam::ui::GamercardUI(
               emulator_window_->window(), emulator_window_->imgui_drawer(),
-              emulator_window_->emulator()->kernel_state(), xuid);
+              emulator_window_->emulator()->kernel_state(), xuid,
+              on_icon_change);
         }
 
         if (ImGui::BeginMenu("Copy")) {
@@ -334,10 +378,53 @@ void ProfileConfigDialog::OnDraw(ImGuiIO& io) {
           path_open.detach();
         }
 
+        ImGui::BeginDisabled(!account.IsLiveEnabled());
+        if (ImGui::BeginMenu("XStorage Content")) {
+          const auto emulator = emulator_window_->emulator();
+          const auto filesystem = emulator->kernel_state()->file_system();
+
+          xe::vfs::HostPathEntry* entry = nullptr;
+          std::string symlink_path;
+
+          if (ImGui::MenuItem("Show Game Data")) {
+            if (emulator->is_title_open()) {
+              symlink_path =
+                  fmt::format("XSTORAGE:user\\{:016X}\\title\\{:08X}",
+                              account.xuid_online.get(), emulator->title_id());
+
+            } else {
+              symlink_path = fmt::format("XSTORAGE:user\\{:016X}",
+                                         account.xuid_online.get());
+            }
+          }
+
+          ImGui::BeginDisabled(!emulator->is_title_open());
+          if (ImGui::MenuItem("Show Game Clips")) {
+            symlink_path =
+                fmt::format("XSTORAGE:clips\\title\\{:08X}\\{:016X}",
+                            emulator->title_id(), account.xuid_online.get());
+          }
+          ImGui::EndDisabled();
+
+          if (!symlink_path.empty()) {
+            entry = reinterpret_cast<xe::vfs::HostPathEntry*>(
+                filesystem->ResolvePath(symlink_path));
+
+            if (entry) {
+              std::thread path_open(LaunchFileExplorer, entry->host_path());
+              path_open.detach();
+            }
+          }
+
+          ImGui::EndMenu();
+        }
+        ImGui::EndDisabled();
+
         if (!emulator_window_->emulator()->is_title_open()) {
           ImGui::Separator();
 
           if (account.IsLiveEnabled()) {
+            ImGui::BeginDisabled(!is_signedin);
             if (ImGui::BeginMenu("Convert to Offline Profile")) {
               ImGui::BeginTooltip();
               ImGui::TextUnformatted(
@@ -351,13 +438,16 @@ void ProfileConfigDialog::OnDraw(ImGuiIO& io) {
               if (ImGui::MenuItem("Yes, convert it!")) {
                 profile_manager->ConvertToOfflineProfile(xuid);
                 ImGui::EndMenu();
+                ImGui::EndDisabled();
                 ImGui::EndPopup();
                 return false;
               }
 
               ImGui::EndMenu();
             }
+            ImGui::EndDisabled();
           } else {
+            ImGui::BeginDisabled(!is_signedin);
             if (ImGui::BeginMenu("Convert to Xbox Live-Enabled Profile")) {
               ImGui::BeginTooltip();
               ImGui::TextUnformatted(
@@ -371,12 +461,14 @@ void ProfileConfigDialog::OnDraw(ImGuiIO& io) {
               if (ImGui::MenuItem("Yes, convert it!")) {
                 profile_manager->ConvertToXboxLiveEnabledProfile(xuid);
                 ImGui::EndMenu();
+                ImGui::EndDisabled();
                 ImGui::EndPopup();
                 return false;
               }
 
               ImGui::EndMenu();
             }
+            ImGui::EndDisabled();
           }
 
           if (ImGui::BeginMenu("Delete Profile")) {
@@ -410,6 +502,7 @@ void ProfileConfigDialog::OnDraw(ImGuiIO& io) {
             context_menu_fun, [=, this]() { LoadProfileIcon(xuid); },
             &selected_xuid_)) {
       ImGui::PopID();
+      ImGui::EndChild();
       ImGui::End();
       return;
     }
@@ -417,6 +510,8 @@ void ProfileConfigDialog::OnDraw(ImGuiIO& io) {
     ImGui::PopID();
     ImGui::Separator();
   }
+
+  ImGui::EndChild();
 
   ImGui::Spacing();
 
@@ -478,7 +573,7 @@ void ManagerDialog::OnDraw(ImGuiIO& io) {
       ImGui::Separator();
     }
 
-    ImGui::SetWindowFontScale(1.2f);
+    ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.2f);
 
     ImGui::BeginDisabled(is_profile_signed_in);
     if (ImGui::Button("Friends", btn_size)) {
@@ -505,7 +600,7 @@ void ManagerDialog::OnDraw(ImGuiIO& io) {
       ImDrawList* draw_list = ImGui::GetWindowDrawList();
 
       draw_list->AddRect(button_pos, button_end, IM_COL32(255, 0, 0, 255), 0.0f,
-                         0, 3.0f);
+                         3.0f);
     }
 
     if (ImGui::Button("Delete Netplay Profiles", btn_size)) {
@@ -524,7 +619,7 @@ void ManagerDialog::OnDraw(ImGuiIO& io) {
       ImGui::OpenPopup("UPnP and Ports");
     }
 
-    ImGui::SetWindowFontScale(1.0f);
+    ImGui::PopFont();
 
     if (!friends_args.friends_open) {
       friends_args.first_draw = false;

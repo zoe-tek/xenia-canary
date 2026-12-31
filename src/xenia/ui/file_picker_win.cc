@@ -11,7 +11,7 @@
 #include "xenia/base/platform_win.h"
 #include "xenia/base/string.h"
 #include "xenia/ui/file_picker.h"
-#include "xenia/ui/window_win.h"
+#include "xenia/ui/window.h"
 
 // Microsoft headers after platform_win.h.
 #include <wrl/client.h>
@@ -29,7 +29,7 @@ class Win32FilePicker : public FilePicker {
  private:
 };
 
-std::unique_ptr<FilePicker> FilePicker::Create() {
+std::unique_ptr<FilePicker> CreatePlatformFilePicker() {
   return std::make_unique<Win32FilePicker>();
 }
 
@@ -46,7 +46,7 @@ class CDialogEventHandler : public IFileDialogEvents,
         {&__uuidof(IFileDialogControlEvents),
          static_cast<decltype(qit[1].dwOffset)>(
              OFFSETOFCLASS(IFileDialogControlEvents, CDialogEventHandler))},
-        {0},
+        {nullptr},
     };
     return QISearch(this, qit, riid, ppv);
   }
@@ -55,7 +55,9 @@ class CDialogEventHandler : public IFileDialogEvents,
 
   IFACEMETHODIMP_(ULONG) Release() {
     long cRef = InterlockedDecrement(&_cRef);
-    if (!cRef) delete this;
+    if (!cRef) {
+      delete this;
+    }
     return cRef;
   }
 
@@ -96,7 +98,7 @@ class CDialogEventHandler : public IFileDialogEvents,
 };
 
 HRESULT CDialogEventHandler_CreateInstance(REFIID riid, void** ppv) {
-  *ppv = NULL;
+  *ppv = nullptr;
   auto dialog_event_handler = new (std::nothrow) CDialogEventHandler();
   HRESULT hr = dialog_event_handler ? S_OK : E_OUTOFMEMORY;
   if (SUCCEEDED(hr)) {
@@ -119,7 +121,7 @@ bool Win32FilePicker::Show(Window* parent_window) {
   HRESULT hr;
 
   if (mode() == Mode::kOpen) {
-    hr = CoCreateInstance(CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER,
+    hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
                           IID_PPV_ARGS(&file_dialog));
     if (!SUCCEEDED(hr)) {
       return false;
@@ -127,7 +129,7 @@ bool Win32FilePicker::Show(Window* parent_window) {
 
     hr = file_dialog.As(&open_dialog);
   } else {
-    hr = CoCreateInstance(CLSID_FileSaveDialog, NULL, CLSCTX_INPROC_SERVER,
+    hr = CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER,
                           IID_PPV_ARGS(&file_dialog));
     if (!SUCCEEDED(hr)) {
       return false;
@@ -141,25 +143,36 @@ bool Win32FilePicker::Show(Window* parent_window) {
   }
 
   hr = file_dialog->SetDefaultExtension(
-      (LPCWSTR)xe::to_utf16(default_extension()).c_str());
+      reinterpret_cast<LPCWSTR>(xe::to_utf16(default_extension()).c_str()));
   if (!SUCCEEDED(hr)) {
     return false;
   }
 
-  hr = file_dialog->SetTitle((LPCWSTR)xe::to_utf16(title()).c_str());
+  hr = file_dialog->SetTitle(
+      reinterpret_cast<LPCWSTR>(xe::to_utf16(title()).c_str()));
   if (!SUCCEEDED(hr)) {
     return false;
   }
 
   hr = file_dialog->SetDefaultExtension(
-      (LPCWSTR)xe::to_utf16(default_extension()).c_str());
+      reinterpret_cast<LPCWSTR>(xe::to_utf16(default_extension()).c_str()));
   if (!SUCCEEDED(hr)) {
     return false;
   }
 
-  hr = file_dialog->SetFileName((LPCWSTR)xe::to_utf16(file_name()).c_str());
+  hr = file_dialog->SetFileName(
+      reinterpret_cast<LPCWSTR>(xe::to_utf16(file_name()).c_str()));
   if (!SUCCEEDED(hr)) {
     return false;
+  }
+
+  if (!initial_directory().empty()) {
+    Microsoft::WRL::ComPtr<IShellItem> folder;
+
+    if (SUCCEEDED(SHCreateItemFromParsingName(
+            initial_directory().c_str(), nullptr, IID_PPV_ARGS(&folder)))) {
+      file_dialog->SetFolder(folder.Get());
+    }
   }
 
   DWORD flags;
@@ -220,7 +233,7 @@ bool Win32FilePicker::Show(Window* parent_window) {
 
   // Show the dialog modally.
   hr = file_dialog->Show(
-      parent_window ? static_cast<const Win32Window*>(parent_window)->hwnd()
+      parent_window ? static_cast<HWND>(parent_window->GetNativeHandle())
                     : nullptr);
   file_dialog->Unadvise(cookie);
   if (!SUCCEEDED(hr)) {

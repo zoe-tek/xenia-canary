@@ -9,49 +9,32 @@
 
 #include "xenia/gpu/graphics_system.h"
 
+#include <charconv>
+#include <cstdlib>
+
+#include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
 #include "xenia/base/threading.h"
+#include "xenia/base/utf8.h"
 #include "xenia/config.h"
+#include "xenia/emulator.h"
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/kernel/XLiveAPI.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/ui/graphics_provider.h"
+#include "xenia/ui/imgui_crash_dialog.h"
 #include "xenia/ui/window.h"
 #include "xenia/ui/windowed_app_context.h"
 
-DEFINE_uint32(internal_display_resolution, 8,
-              "Allow games that support different resolutions to render "
-              "in a specific resolution.\n"
-              "This is not guaranteed to work with all games or improve "
-              "performance.\n"
-              "   0=640x480\n"
-              "   1=640x576\n"
-              "   2=720x480\n"
-              "   3=720x576\n"
-              "   4=800x600\n"
-              "   5=848x480\n"
-              "   6=1024x768\n"
-              "   7=1152x864\n"
-              "   8=1280x720 (Default)\n"
-              "   9=1280x768\n"
-              "   10=1280x960\n"
-              "   11=1280x1024\n"
-              "   12=1360x768\n"
-              "   13=1440x900\n"
-              "   14=1680x1050\n"
-              "   15=1920x540\n"
-              "   16=1920x1080\n"
-              "   17=internal_display_resolution_x/y",
-              "Video");
-DEFINE_uint32(internal_display_resolution_x, 1280,
+DEFINE_uint32(custom_internal_display_resolution_x, 0,
               "Custom width. See internal_display_resolution. Range 1-1920.",
               "Video");
-DEFINE_uint32(internal_display_resolution_y, 720,
+DEFINE_uint32(custom_internal_display_resolution_y, 0,
               "Custom height. See internal_display_resolution. Range 1-1080.\n",
               "Video");
 
@@ -59,7 +42,7 @@ DEFINE_bool(
     store_shaders, true,
     "Store shaders persistently and load them when loading games to avoid "
     "runtime spikes and freezes when playing the game not for the first time.",
-    "GPU");
+    "GPU.Debug");
 
 namespace xe {
 namespace gpu {
@@ -84,6 +67,17 @@ GraphicsSystem::GraphicsSystem() : frame_limiter_worker_running_(false) {
 
 GraphicsSystem::~GraphicsSystem() = default;
 
+// The trace writer is compiled out of Release unless XENIA_ENABLE_GPU_TRACE is
+// enabled.
+constexpr bool kTraceCaptureAvailable =
+    XE_ENABLE_TRACE_WRITER_INSTRUMENTATION != 0;
+
+static void WarnTraceCaptureUnavailable() {
+  XELOGW(
+      "GPU trace capture isn't built into this configuration; use a Debug "
+      "build or enable the XENIA_ENABLE_GPU_TRACE CMake option");
+}
+
 X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
                                kernel::KernelState* kernel_state,
                                ui::WindowedAppContext* app_context,
@@ -96,28 +90,14 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
   scaled_aspect_x_ = 16;
   scaled_aspect_y_ = 9;
 
-  auto custom_res_x = cvars::internal_display_resolution_x;
-  auto custom_res_y = cvars::internal_display_resolution_y;
-  if (!custom_res_x || custom_res_x > 1920 || !custom_res_y ||
-      custom_res_y > 1080) {
-    OVERRIDE_uint32(internal_display_resolution_x,
-                    internal_display_resolution_entries[8].first);
-    OVERRIDE_uint32(internal_display_resolution_y,
-                    internal_display_resolution_entries[8].second);
-    config::SaveConfig();
-    xe::FatalError(fmt::format(
-        "Invalid custom resolution specified: {}x{}\n"
-        "Width must be between 1-1920.\nHeight must be between 1-1080.",
-        custom_res_x, custom_res_y));
-  }
-
   if (with_presentation && provider_) {
     // Safe if either the UI thread call or the presenter creation fails.
     if (app_context_) {
       app_context_->CallInUIThreadSynchronous([this]() {
         presenter_ = provider_->CreatePresenter(
             [this](bool is_responsible, bool statically_from_ui_thread) {
-              OnHostGpuLossFromAnyThread(is_responsible);
+              OnHostGpuLossFromAnyThread(is_responsible,
+                                         "Lost while presenting");
             });
       });
     } else {
@@ -125,14 +105,45 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
       // image.
       presenter_ = provider_->CreatePresenter(
           [this](bool is_responsible, bool statically_from_ui_thread) {
-            OnHostGpuLossFromAnyThread(is_responsible);
+            OnHostGpuLossFromAnyThread(is_responsible, "Lost while presenting");
           });
+    }
+
+    if (presenter_) {
+      presenter_->SetFrameRateSource([this]() { return GetFramesPerSecond(); });
     }
   }
 
   // Create command processor. This will spin up a thread to process all
   // incoming ringbuffer packets.
   command_processor_ = CreateCommandProcessor();
+
+  // Trace requests from the command line, made before Initialize starts the
+  // command processor thread, which reads the frame numbers on every swap.
+  if (cvars::trace_gpu_stream) {
+    BeginTracing();
+  }
+  std::vector<uint32_t> trace_frame_numbers;
+  for (std::string_view frame :
+       utf8::split(cvars::trace_gpu_frames, ", ", true)) {
+    uint32_t frame_number;
+    auto [end, error] = std::from_chars(
+        frame.data(), frame.data() + frame.size(), frame_number);
+    if (error != std::errc() || end != frame.data() + frame.size()) {
+      XELOGW("Ignoring invalid frame number \"{}\" in trace_gpu_frames", frame);
+      continue;
+    }
+    trace_frame_numbers.push_back(frame_number);
+  }
+  if (!trace_frame_numbers.empty()) {
+    if constexpr (kTraceCaptureAvailable) {
+      command_processor_->SetTraceFrameNumbers(cvars::trace_gpu_prefix,
+                                               std::move(trace_frame_numbers));
+    } else {
+      WarnTraceCaptureUnavailable();
+    }
+  }
+
   if (!command_processor_->Initialize()) {
     XELOGE("Unable to initialize command processor");
     return X_STATUS_UNSUCCESSFUL;
@@ -150,15 +161,14 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
       kernel::object_ref<kernel::XHostThread>(new kernel::XHostThread(
           kernel_state_, 128 * 1024, 0,
           [this]() {
-            uint64_t normalized_framerate_limit = 60;
-
-            const double vsync_duration_d =
-                cvars::vsync
-                    ? std::max<double>(5.0,
-                                       1000.0 / static_cast<double>(
-                                                    normalized_framerate_limit))
-                    : 1.0;
             uint64_t last_frame_time = Clock::QueryGuestTickCount();
+            // Deadline the Linux branch paces to, and the most lateness it
+            // will try to make up before giving the missed beats up.
+            using steady_time_point = std::chrono::steady_clock::time_point;
+            steady_time_point next_vblank_deadline{};
+            constexpr auto kMaxVblankCatchUp = std::chrono::seconds(1);
+            (void)next_vblank_deadline;
+            (void)kMaxVblankCatchUp;
     // Sleep for 90% of the vblank duration on Windows, spin for 10%
     // Linux uses full sleep duration due to scheduler quantum issues
 #if XE_PLATFORM_WIN32
@@ -169,11 +179,32 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
 #endif
 
             while (frame_limiter_worker_running_) {
+              ClearStaleFrameRate();
+
+              // If there is no title running then there is no need for guest
+              // frame limiter thread.
+              if (!kernel_state_->is_title_open()) {
+                xe::threading::Sleep(std::chrono::milliseconds(100));
+                continue;
+              }
+
+              const bool is_vsync_enabled = cvars::vsync;
+              uint64_t normalized_framerate_limit = cvars::framerate_limit;
+
+              // If VSYNC is enabled, but frames are not limited,
+              // lock framerate at default value of 60
+              if (normalized_framerate_limit == 0 && is_vsync_enabled) {
+                normalized_framerate_limit = 60;
+              }
+
+              const double vsync_duration_d =
+                  std::max(5.0, 1000.0 / double(normalized_framerate_limit));
+
               register_file()->values[XE_GPU_REG_D1MODE_V_COUNTER] +=
-                  GetInternalDisplayResolution().second;
+                  GetResolution().second;
 
 #if XE_PLATFORM_WIN32
-              if (cvars::vsync) {
+              if (is_vsync_enabled) {
                 const uint64_t current_time = Clock::QueryGuestTickCount();
                 const uint64_t tick_freq = Clock::guest_tick_frequency();
                 const uint64_t time_delta = current_time - last_frame_time;
@@ -192,7 +223,7 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
                 }
               }
 
-              if (!cvars::vsync) {
+              if (!is_vsync_enabled) {
                 MarkVblank();
                 if (normalized_framerate_limit > 0) {
                   // framerate_limit is over 0, vsync disabled
@@ -208,17 +239,51 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
               }
 #endif
 #if XE_PLATFORM_LINUX
-              // Linux: Use simplified timing logic to avoid oversleeping
               MarkVblank();
 
-              if (cvars::vsync || normalized_framerate_limit > 0) {
+              if (is_vsync_enabled || normalized_framerate_limit > 0) {
                 uint64_t sleep_duration_ns =
                     static_cast<uint64_t>(vsync_duration_d * 1000000.0);
-                if (!cvars::vsync && normalized_framerate_limit > 0) {
+                if (!is_vsync_enabled && normalized_framerate_limit > 0) {
                   sleep_duration_ns = 1000000000 / normalized_framerate_limit;
                 }
-                threading::NanoSleep(sleep_duration_ns);
+                // Sleeping a flat period from wherever the thread woke makes
+                // the real period that period plus the interrupt dispatch
+                // plus the scheduler's wake-up latency, and none of it is
+                // ever made up. Audio drains at the device's own fixed rate,
+                // so a beat the guest does not get is picture time lost
+                // against the sound for good. Pace to a deadline instead and
+                // deliver the missed beats.
+                const auto period = std::chrono::nanoseconds(std::max<int64_t>(
+                    1, static_cast<int64_t>(
+                           static_cast<double>(sleep_duration_ns) /
+                           Clock::guest_time_scalar())));
+                auto now = std::chrono::steady_clock::now();
+                // A pause is not missed beats: start again from now after
+                // one.
+                if (vblank_deadline_reset_.exchange(false) ||
+                    next_vblank_deadline == steady_time_point()) {
+                  next_vblank_deadline = now;
+                }
+                next_vblank_deadline += period;
+                if (next_vblank_deadline > now) {
+                  threading::NanoSleep(
+                      std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          next_vblank_deadline - now)
+                          .count());
+                } else if (now - next_vblank_deadline > kMaxVblankCatchUp) {
+                  // Further behind than catching up could hide: give the
+                  // missed beats up rather than running the guest fast
+                  // through what was a real freeze.
+                  next_vblank_deadline = now + period;
+                  threading::NanoSleep(period.count());
+                }
+                // Otherwise loop straight round without sleeping, delivering
+                // the missed beats until the guest has had as many as real
+                // time says it should.
               } else {
+                // Don't catch up on this time if a limit is set later.
+                next_vblank_deadline = steady_time_point();
                 xe::threading::Sleep(std::chrono::milliseconds(1));
               }
 #endif
@@ -230,11 +295,18 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
   frame_limiter_worker_thread_->set_can_debugger_suspend(true);
   frame_limiter_worker_thread_->set_name("GPU Frame limiter");
   frame_limiter_worker_thread_->Create();
+  // The Windows branch spins for part of each period, which is what the
+  // lowest priority is for. The Linux branch only sleeps, so there it buys
+  // nothing and costs wake-up latency: kLowest maps to nice 15 against nice 0
+  // for every other thread in the process, and any other busy program then
+  // delays the guest's vblanks.
+#if XE_PLATFORM_WIN32
   frame_limiter_worker_thread_->thread()->set_priority(
       threading::ThreadPriority::kLowest);
-  if (cvars::trace_gpu_stream) {
-    BeginTracing();
-  }
+#else
+  frame_limiter_worker_thread_->thread()->set_priority(
+      threading::ThreadPriority::kNormal);
+#endif
 
   return X_STATUS_SUCCESS;
 }
@@ -248,7 +320,8 @@ void GraphicsSystem::Shutdown() {
 
   if (frame_limiter_worker_thread_) {
     frame_limiter_worker_running_ = false;
-    frame_limiter_worker_thread_->Wait(0, 0, 0, nullptr);
+    frame_limiter_worker_thread_->Wait(0, kernel::X_KPROCESSOR_MODE::KernelMode,
+                                       0, nullptr);
     frame_limiter_worker_thread_.reset();
   }
 
@@ -265,8 +338,8 @@ void GraphicsSystem::Shutdown() {
   provider_.reset();
 }
 
-void GraphicsSystem::OnHostGpuLossFromAnyThread(
-    [[maybe_unused]] bool is_responsible) {
+void GraphicsSystem::OnHostGpuLossFromAnyThread(bool is_responsible,
+                                                std::string_view reason) {
   // TODO(Triang3l): Somehow gain exclusive ownership of the Provider (may be
   // used by the command processor, the presenter, and possibly anything else,
   // it's considered free-threaded, except for lifetime management which will be
@@ -280,9 +353,45 @@ void GraphicsSystem::OnHostGpuLossFromAnyThread(
   if (host_gpu_loss_reported_.test_and_set(std::memory_order_relaxed)) {
     return;
   }
+
+  config::SaveConfig();
+
   kernel_state()->GetXboxLiveAPI()->DeleteAllSessionsByMac();
   kernel_state()->xam_state()->StopPeriodicMaintenance();
-  xe::FatalError("Graphics device lost (probably due to an internal error)");
+
+  constexpr std::string_view kMessage =
+      "Graphics device lost (probably due to an internal error)";
+
+  XELOGE("{} - backend {}, {}{}", kMessage, name(),
+         is_responsible ? "caused by Xenia" : "caused externally",
+         reason.empty() ? std::string() : fmt::format(", {}", reason));
+  FlushLog();
+
+  // ImGui is drawn on the lost device, so the usual crash dialog can't be
+  // shown. Fall back to the plain message box if there's no window.
+  Emulator* emulator = kernel_state_ ? kernel_state_->emulator() : nullptr;
+
+  if (emulator) {
+    ui::CrashReport report;
+    report.heading = "The graphics device was lost";
+    report.description =
+        "The graphics device stopped responding. This is likely caused by a "
+        "GPU driver crash.\n"
+        "Copy the details or attach the log when reporting this crash.";
+
+    report.details.emplace_back("Backend", name());
+
+    if (!reason.empty()) {
+      report.details.emplace_back("Reason", std::string(reason));
+    }
+
+    if (emulator->ShowNativeCrashDialog(std::move(report))) {
+      ShutdownLogging();
+      std::exit(EXIT_FAILURE);
+    }
+  }
+
+  xe::FatalError(kMessage);
 }
 
 uint32_t GraphicsSystem::ReadRegisterThunk(void* ppc_context,
@@ -303,6 +412,8 @@ uint32_t GraphicsSystem::ReadRegister(uint32_t addr) {
       return 0x08100748;
     case 0x0F01:  // RB_BC_CONTROL
       return 0x0000200E;
+    case 0x0F2D:  // RB_HSIO_INTERFACE_ALIGNER_VALUE
+      return 0x00BBBBBB;
     case 0x1951:  // interrupt status
       return 1;   // vblank
     case 0x1961:  // AVIVO_D1MODE_VIEWPORT_SIZE
@@ -325,6 +436,10 @@ void GraphicsSystem::WriteRegister(uint32_t addr, uint32_t value) {
   switch (r) {
     case 0x01C5:  // CP_RB_WPTR
       command_processor_->UpdateWritePointer(value);
+      break;
+    case 0x0F01:  // RB_BC_CONTROL
+      break;
+    case 0x0F2D:  // RB_HSIO_INTERFACE_ALIGNER_VALUE
       break;
     case 0x1844:  // AVIVO_D1GRPH_PRIMARY_SURFACE_ADDRESS
       break;
@@ -354,8 +469,42 @@ void GraphicsSystem::SetInterruptCallback(uint32_t callback,
 }
 
 void GraphicsSystem::DispatchInterruptCallback(uint32_t source, uint32_t cpu) {
+  // Counted before the callback is read, for DetachTitle.
+  interrupt_dispatch_count_.fetch_add(1);
   kernel_state()->EmulateCPInterruptDPC(interrupt_callback_,
                                         interrupt_callback_data_, source, cpu);
+  interrupt_dispatch_count_.fetch_sub(1);
+}
+
+void GraphicsSystem::DetachTitle() {
+  SetInterruptCallback(0, 0);
+  // Let a callback already being dispatched finish.
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+
+  while (interrupt_dispatch_count_.load() != 0) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      XELOGW("GraphicsSystem: Interrupt callback is still running");
+      break;
+    }
+
+    xe::threading::Sleep(std::chrono::milliseconds(1));
+  }
+
+  if (command_processor_) {
+    command_processor_->DisableReadPointerWriteBack();
+  }
+}
+
+void GraphicsSystem::ClearGuestOutput() {
+  if (!presenter_ || !command_processor_) {
+    return;
+  }
+
+  // Guest output is refreshed from the command processor thread. A zero size
+  // disables it, presenting a black screen until the next title swaps.
+  command_processor_->CallInThread(
+      [this]() { presenter_->RefreshGuestOutput(0, 0, 0, 0, nullptr); });
 }
 
 void GraphicsSystem::MarkVblank() {
@@ -368,6 +517,79 @@ void GraphicsSystem::MarkVblank() {
   //     something wrong and the CP will block waiting for code that
   //     needs to be run in the interrupt.
   DispatchInterruptCallback(0, 2);
+}
+
+void GraphicsSystem::OnGuestSwap() {
+  const uint64_t now = Clock::QueryHostTickCount();
+
+  if (!frame_rate_tick_frequency_) {
+    frame_rate_tick_frequency_ =
+        std::max<uint64_t>(Clock::QueryHostTickFrequency(), 1);
+  }
+
+  frame_rate_last_swap_ticks_.store(now, std::memory_order_relaxed);
+
+  const uint64_t previous_swap_ticks = frame_rate_previous_swap_ticks_;
+  frame_rate_previous_swap_ticks_ = now;
+
+  // First swap, or first after a stall: restart the period.
+  if (!previous_swap_ticks ||
+      now - previous_swap_ticks >=
+          frame_rate_tick_frequency_ * kFrameRateStallMs / 1000) {
+    frame_rate_period_start_ticks_ = now;
+    frame_rate_period_swaps_ = 0;
+    return;
+  }
+
+  ++frame_rate_period_swaps_;
+
+  const uint64_t elapsed_ticks = now - frame_rate_period_start_ticks_;
+  if (elapsed_ticks < frame_rate_tick_frequency_ * kFrameRatePeriodMs / 1000) {
+    return;
+  }
+
+  PublishFrameRate(float(double(frame_rate_period_swaps_) *
+                         double(frame_rate_tick_frequency_) /
+                         double(elapsed_ticks)));
+
+  frame_rate_period_start_ticks_ = now;
+  frame_rate_period_swaps_ = 0;
+}
+
+void GraphicsSystem::SetFrameRateCallback(std::function<void()> callback) {
+  std::lock_guard<std::mutex> lock(frame_rate_mutex_);
+  frame_rate_callback_ = std::move(callback);
+}
+
+void GraphicsSystem::PublishFrameRate(float frames_per_second) {
+  std::lock_guard<std::mutex> lock(frame_rate_mutex_);
+
+  frame_rate_frames_per_second_.store(frames_per_second,
+                                      std::memory_order_relaxed);
+
+  if (frame_rate_callback_) {
+    frame_rate_callback_();
+  }
+}
+
+void GraphicsSystem::ClearStaleFrameRate() {
+  if (frame_rate_frames_per_second_.load(std::memory_order_relaxed) == 0.0f) {
+    return;
+  }
+
+  if (kernel_state_->is_title_open()) {
+    const uint64_t last_swap_ticks =
+        frame_rate_last_swap_ticks_.load(std::memory_order_relaxed);
+    const uint64_t now = Clock::QueryHostTickCount();
+    const uint64_t stall_ticks =
+        Clock::QueryHostTickFrequency() * kFrameRateStallMs / 1000;
+
+    if (now < last_swap_ticks || now - last_swap_ticks < stall_ticks) {
+      return;
+    }
+  }
+
+  PublishFrameRate(0.0f);
 }
 
 void GraphicsSystem::ClearCaches() {
@@ -412,11 +634,19 @@ void GraphicsSystem::InitializeShaderStorage(
 }
 
 void GraphicsSystem::RequestFrameTrace() {
-  command_processor_->RequestFrameTrace(cvars::trace_gpu_prefix);
+  if constexpr (kTraceCaptureAvailable) {
+    command_processor_->RequestFrameTrace(cvars::trace_gpu_prefix);
+  } else {
+    WarnTraceCaptureUnavailable();
+  }
 }
 
 void GraphicsSystem::BeginTracing() {
-  command_processor_->BeginTracing(cvars::trace_gpu_prefix);
+  if constexpr (kTraceCaptureAvailable) {
+    command_processor_->BeginTracing(cvars::trace_gpu_prefix);
+  } else {
+    WarnTraceCaptureUnavailable();
+  }
 }
 
 void GraphicsSystem::EndTracing() { command_processor_->EndTracing(); }
@@ -429,6 +659,7 @@ void GraphicsSystem::Pause() {
 
 void GraphicsSystem::Resume() {
   paused_ = false;
+  vblank_deadline_reset_ = true;
 
   command_processor_->Resume();
 }
@@ -447,14 +678,23 @@ bool GraphicsSystem::Restore(ByteStream* stream) {
   return command_processor_->Restore(stream);
 }
 
-std::pair<uint16_t, uint16_t> GraphicsSystem::GetInternalDisplayResolution() {
-  if (cvars::internal_display_resolution >=
-      internal_display_resolution_entries.size()) {
-    return {cvars::internal_display_resolution_x,
-            cvars::internal_display_resolution_y};
+std::pair<uint32_t, uint32_t> GraphicsSystem::GetResolution() const {
+  if (!kernel_state_) {
+    return {1280, 720};
   }
-  return internal_display_resolution_entries
-      [cvars::internal_display_resolution];
+
+  if (cvars::custom_internal_display_resolution_x != 0 &&
+      cvars::custom_internal_display_resolution_y != 0) {
+    return {cvars::custom_internal_display_resolution_x,
+            cvars::custom_internal_display_resolution_y};
+  }
+
+  const auto resolution =
+      kernel::Resolution(kernel_state()->xconfig()->ReadSetting<uint32_t>(
+          kernel::XCONFIG_USER_CATEGORY,
+          kernel::XCONFIG_USER_AV_COMPOSITE_SCREENSZ));
+
+  return {resolution.width_, resolution.height_};
 }
 
 }  // namespace gpu

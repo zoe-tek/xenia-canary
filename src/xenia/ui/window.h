@@ -152,6 +152,12 @@ class Window {
     kHidden,
   };
 
+  enum class WindowResizeAction {
+    kManual,
+    kAutoMaximize,
+    kAutoMinimize,
+  };
+
   static std::unique_ptr<Window> Create(WindowedAppContext& app_context,
                                         const std::string_view title,
                                         uint32_t desired_logical_width,
@@ -160,6 +166,10 @@ class Window {
   virtual ~Window();
 
   WindowedAppContext& app_context() const { return app_context_; }
+
+  // HWND on Windows. Null if not supported or if the window isn't open.
+  // Crash dialogs may call this from other threads.
+  virtual void* GetNativeHandle() const { return nullptr; }
 
   Phase phase() const { return phase_; }
   bool HasActualState() const {
@@ -262,6 +272,16 @@ class Window {
   // user resizes a non-maximized window.
   uint32_t GetDesiredLogicalWidth() const { return desired_logical_width_; }
   uint32_t GetDesiredLogicalHeight() const { return desired_logical_height_; }
+
+  // Changes the desired logical size of the client area in the non-maximized,
+  // non-fullscreen state. If the window is currently maximized or fullscreen,
+  // the new size is applied when it's restored.
+  void SetDesiredLogicalSize(uint32_t new_desired_logical_width,
+                             uint32_t new_desired_logical_height);
+
+  // Resets the window size persisted in the config to the default and resizes
+  // the window to it.
+  void ResetLogicalSizeToDefault();
 
   // 0 width or height may be returned even in case of an open window with a
   // valid non-zero-area surface depending on the platform.
@@ -498,6 +518,8 @@ class Window {
   // different than it was previously.
   virtual void ApplyNewFullscreen() {}
   virtual void ApplyNewTitle() {}
+  // The new size is already stored in the desired logical size.
+  virtual void ApplyNewDesiredLogicalSize() {}
   // can_apply_state_in_current_phase whether the window is in a life cycle
   // phase that would normally accept Apply calls (the native window surely
   // exists), since this function may be called in closed states too to update
@@ -572,6 +594,7 @@ class Window {
   // explicitly.
   bool OnActualSizeUpdate(uint32_t new_physical_width,
                           uint32_t new_physical_height,
+                          WindowResizeAction cause_action,
                           WindowDestructionReceiver& destruction_receiver);
   void OnDesiredFullscreenUpdate(bool new_fullscreen) {
     fullscreen_ = new_fullscreen;
@@ -592,6 +615,8 @@ class Window {
 
   void OnMouseDown(MouseEvent& e,
                    WindowDestructionReceiver& destruction_receiver);
+  void OnMouseDoubleClick(MouseEvent& e,
+                          WindowDestructionReceiver& destruction_receiver);
   void OnMouseMove(MouseEvent& e,
                    WindowDestructionReceiver& destruction_receiver);
   void OnMouseUp(MouseEvent& e,

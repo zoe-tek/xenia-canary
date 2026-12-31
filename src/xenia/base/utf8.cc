@@ -36,7 +36,7 @@ uint32_t lower_ascii(const uint32_t c) {
 }
 
 uint32_t upper_ascii(const uint32_t c) {
-  return c >= 'A' && c <= 'Z' ? c + 32 : c;
+  return c >= 'a' && c <= 'z' ? c - 32 : c;
 }
 
 bool equal_ascii_case(const uint32_t l, const uint32_t r) {
@@ -91,19 +91,18 @@ inline size_t hash_fnv1a(const std::string_view view) {
     return hash;
   };
   auto hash = offset_basis;
-  auto [begin, end] = make_citer(view);
-  for (auto it = begin; it != end; ++it) {
-    uint32_t c;
+
+  // By byte, as the names may not be valid UTF-8.
+  for (const char ch : view) {
+    uint8_t c = static_cast<uint8_t>(ch);
+
     if constexpr (LOWER) {
-      c = lower_ascii(*it);
-    } else {
-      c = *it;
+      c = static_cast<uint8_t>(lower_ascii(c));
     }
-    hash = work(hash, uint8_t((c >> 0) & 0xFF));
-    hash = work(hash, uint8_t((c >> 8) & 0xFF));
-    hash = work(hash, uint8_t((c >> 16) & 0xFF));
-    hash = work(hash, uint8_t((c >> 24) & 0xFF));
+
+    hash = work(hash, c);
   }
+
   return hash;
 }
 
@@ -455,7 +454,7 @@ bool ends_with_case(const std::string_view haystack,
   auto end = it;
   --it;
 
-  for (size_t i = 0; i < needle_count; ++i) {
+  for (size_t i = 1; i < needle_count; ++i) {
     if (it == haystack_begin) {
       // not enough room in target for search
       return false;

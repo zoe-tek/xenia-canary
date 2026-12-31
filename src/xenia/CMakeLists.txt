@@ -43,16 +43,12 @@ add_subdirectory(app)
 add_subdirectory(apu/sdl)
 add_subdirectory(helper/sdl)
 add_subdirectory(hid/sdl)
+add_subdirectory(hid/keyboard)
 
 # Platform-conditional modules
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  add_subdirectory(apu/alsa)
-endif()
-
 if(WIN32)
   add_subdirectory(apu/xaudio2)
   add_subdirectory(gpu/d3d12)
-  add_subdirectory(hid/winkey)
   add_subdirectory(hid/xinput)
   add_subdirectory(ui/d3d12)
 endif()

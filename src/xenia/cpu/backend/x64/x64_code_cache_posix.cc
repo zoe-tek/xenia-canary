@@ -55,7 +55,9 @@ static size_t WriteULEB128(uint8_t* p, uint64_t value) {
   do {
     uint8_t byte = value & 0x7F;
     value >>= 7;
-    if (value) byte |= 0x80;
+    if (value) {
+      byte |= 0x80;
+    }
     p[count++] = byte;
   } while (value);
   return count;
@@ -91,6 +93,8 @@ class PosixX64CodeCache : public X64CodeCache {
   void PlaceCode(uint32_t guest_address, void* machine_code,
                  const EmitFunctionInfo& func_info, void* code_execute_address,
                  UnwindReservation unwind_reservation) override;
+  void MarkGuestUnwindStart() override;
+  void ResetGuestUnwind() override;
 
   void InitializeUnwindEntry(uint8_t* unwind_entry_address,
                              void* code_execute_address,
@@ -100,6 +104,8 @@ class PosixX64CodeCache : public X64CodeCache {
   std::vector<void*> registered_frames_;
   // Current number of unwind table entries.
   uint32_t unwind_table_count_ = 0;
+  size_t guest_registered_frames_start_ = 0;
+  uint32_t guest_unwind_table_start_ = 0;
 };
 
 std::unique_ptr<X64CodeCache> X64CodeCache::Create() {
@@ -138,6 +144,20 @@ X64CodeCache::UnwindReservation PosixX64CodeCache::RequestUnwindReservation(
   unwind_reservation.table_slot = unwind_table_count_++;
   unwind_reservation.entry_address = entry_address;
   return unwind_reservation;
+}
+
+void PosixX64CodeCache::MarkGuestUnwindStart() {
+  guest_registered_frames_start_ = registered_frames_.size();
+  guest_unwind_table_start_ = unwind_table_count_;
+}
+
+void PosixX64CodeCache::ResetGuestUnwind() {
+  for (size_t i = guest_registered_frames_start_; i < registered_frames_.size();
+       ++i) {
+    __deregister_frame(registered_frames_[i]);
+  }
+  registered_frames_.resize(guest_registered_frames_start_);
+  unwind_table_count_ = guest_unwind_table_start_;
 }
 
 void PosixX64CodeCache::PlaceCode(uint32_t guest_address, void* machine_code,
@@ -275,29 +295,29 @@ void PosixX64CodeCache::InitializeUnwindEntry(
     // For thunk functions, encode callee-saved register save locations.
     // The thunk saves non-volatile registers at known offsets from RSP.
     if (func_info.stack_size == StackLayout::THUNK_STACK_SIZE) {
-      size_t cfa = 8 + func_info.stack_size;  // 272
+      size_t cfa = 8 + func_info.stack_size;  // 368
 
-      // RBX at rsp+0x18 → CFA-248, factored offset = 31
+      // RBX at rsp+0x18 → CFA-344, factored offset = 43
       *p++ = 0x80 | kDwarfRegRBX;
       p += WriteULEB128(p, (cfa - 0x18) / 8);
 
-      // RBP at rsp+0x20 → CFA-240, factored offset = 30
+      // RBP at rsp+0x20 → CFA-336, factored offset = 42
       *p++ = 0x80 | kDwarfRegRBP;
       p += WriteULEB128(p, (cfa - 0x20) / 8);
 
-      // R12 at rsp+0x40 → CFA-208, factored offset = 26
+      // R12 at rsp+0x40 → CFA-304, factored offset = 38
       *p++ = 0x80 | kDwarfRegR12;
       p += WriteULEB128(p, (cfa - 0x40) / 8);
 
-      // R13 at rsp+0x48 → CFA-200, factored offset = 25
+      // R13 at rsp+0x48 → CFA-296, factored offset = 37
       *p++ = 0x80 | kDwarfRegR13;
       p += WriteULEB128(p, (cfa - 0x48) / 8);
 
-      // R14 at rsp+0x50 → CFA-192, factored offset = 24
+      // R14 at rsp+0x50 → CFA-288, factored offset = 36
       *p++ = 0x80 | kDwarfRegR14;
       p += WriteULEB128(p, (cfa - 0x50) / 8);
 
-      // R15 at rsp+0x58 → CFA-184, factored offset = 23
+      // R15 at rsp+0x58 → CFA-280, factored offset = 35
       *p++ = 0x80 | kDwarfRegR15;
       p += WriteULEB128(p, (cfa - 0x58) / 8);
     }

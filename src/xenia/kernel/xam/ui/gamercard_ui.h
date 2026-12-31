@@ -26,6 +26,8 @@ struct GamercardSettings {
   char online_xuid[0x11];
   char online_domain[0x14];
   X_XAMACCOUNTINFO::AccountSubscriptionTier account_subscription_tier;
+  X_XAMACCOUNTINFO::AccountXboxLiveServiceProvider account_service_provider;
+  int account_service_provider_index;
 
   // GPD settings
   std::map<UserSettingId, UserDataTypes> gpd_settings;
@@ -44,7 +46,8 @@ struct GamercardSettings {
 class GamercardUI final : public XamDialog {
  public:
   GamercardUI(xe::ui::Window* window, xe::ui::ImGuiDrawer* imgui_drawer,
-              KernelState* kernel_state, uint64_t xuid);
+              KernelState* kernel_state, uint64_t xuid,
+              std::function<void()> on_icon_change = {});
 
   ~GamercardUI() = default;
 
@@ -71,13 +74,21 @@ class GamercardUI final : public XamDialog {
 
   void SelectNewIcon();
 
+  X_XAMACCOUNTINFO::AccountXboxLiveServiceProvider GetServiceProviderFromIndex(
+      uint32_t index);
+  uint32_t GetServiceProviderIndex(
+      X_XAMACCOUNTINFO::AccountXboxLiveServiceProvider service_provider);
+
   const uint64_t xuid_ = 0;
   const bool is_signed_in_ = false;
   const bool is_valid_gamertag_ = true;
 
   bool has_opened_ = false;
+  float left_label_width_ = 0.0f;
+  float right_label_width_ = 0.0f;
   KernelState* kernel_state_;
   xe::ui::Window* window_;
+  std::function<void()> on_icon_change_;
 
   // We're storing OG and current values to compare at the end and send what was
   // changed.

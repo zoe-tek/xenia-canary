@@ -32,7 +32,7 @@ enum SessionFlags {
   JOIN_VIA_PRESENCE_DISABLED = 0x0200,
   JOIN_IN_PROGRESS_DISABLED = 0x0400,
   JOIN_VIA_PRESENCE_FRIENDS_ONLY = 0x0800,
-  UNKNOWN = 0x1000,  // 4156091D and 5841128F sets this flag?
+  UNKNOWN = 0x1000,  // 584113DB, 4156091D and 5841128F sets this flag?
 
   SINGLEPLAYER_WITH_STATS = PRESENCE | STATS | INVITES_DISABLED |
                             JOIN_VIA_PRESENCE_DISABLED |
@@ -51,13 +51,13 @@ enum SessionFlags {
 
 inline bool IsOfflineSession(const SessionFlags flags) { return !flags; }
 
-inline bool IsSystemlinkSession(const SessionFlags flags) {
-  return !IsOfflineSession(flags) &&
-         (flags & ~SessionFlags::SYSTEMLINK_FEATURES) == 0;
-}
-
 inline bool IsXboxLiveSession(const SessionFlags flags) {
   return !IsOfflineSession(flags) && flags & SessionFlags::LIVE_FEATURES;
+}
+
+inline bool IsSystemlinkSession(const SessionFlags flags) {
+  return !IsOfflineSession(flags) && !IsXboxLiveSession(flags) &&
+         flags & SessionFlags::SYSTEMLINK_FEATURES;
 }
 
 enum STATE_FLAGS : uint32_t {

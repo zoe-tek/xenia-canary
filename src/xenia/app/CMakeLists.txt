@@ -96,6 +96,7 @@ target_link_libraries(xenia-app PRIVATE
   xenia-debug-ui
   xenia-helper-sdl
   xenia-hid-sdl
+  xenia-hid-keyboard
 )
 
 # Architecture-specific backend
@@ -110,17 +111,15 @@ if(WIN32)
   target_link_libraries(xenia-app PRIVATE
     xenia-apu-xaudio2
     xenia-gpu-d3d12
-    xenia-hid-winkey
     xenia-hid-xinput
     xenia-ui-d3d12
   )
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_libraries(xenia-app PRIVATE
-    xenia-apu-alsa
     X11
     xcb
     X11-xcb
-    SDL2
+    SDL3
   )
 endif()
 

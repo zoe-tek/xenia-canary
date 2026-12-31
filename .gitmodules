@@ -29,8 +29,8 @@
 [submodule "third_party/cxxopts"]
 	path = third_party/cxxopts
 	url = https://github.com/jarro2783/cxxopts.git
-[submodule "third_party/SDL2"]
-	path = third_party/SDL2
+[submodule "third_party/SDL3"]
+  path = third_party/SDL3
 	url = https://github.com/libsdl-org/SDL.git
 [submodule "third_party/utfcpp"]
 	path = third_party/utfcpp
@@ -104,11 +104,17 @@
 	path = third_party/xbyak_aarch64
 	url = https://github.com/fujitsu/xbyak_aarch64.git
 [submodule "third_party/libcurl"]
-	path = third_party/libcurl
-	url = https://github.com/curl/curl.git
+  path = third_party/libcurl
+  url = https://github.com/curl/curl.git
 [submodule "third_party/miniupnp"]
-	path = third_party/miniupnp
-	url = https://github.com/miniupnp/miniupnp.git
+  path = third_party/miniupnp
+  url = https://github.com/miniupnp/miniupnp.git
 [submodule "third_party/wolfssl"]
-	path = third_party/wolfssl
-	url = https://github.com/wolfssl/wolfssl.git
+  path = third_party/wolfssl
+  url = https://github.com/wolfssl/wolfssl.git
+[submodule "third_party/GameNetworkingSockets"]
+  path = third_party/GameNetworkingSockets
+  url = https://github.com/OpenCombas/GameNetworkingSockets.git
+[submodule "third_party/protobuf"]
+  path = third_party/protobuf
+  url = https://github.com/protocolbuffers/protobuf.git

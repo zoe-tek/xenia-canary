@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "xenia/base/hash.h"
+#include "xenia/base/memory.h"
 #include "xenia/base/platform.h"
 #include "xenia/base/threading.h"
 #include "xenia/base/xxhash.h"
@@ -99,7 +100,8 @@ class VulkanPipelineCache {
   VulkanPipelineCache(VulkanCommandProcessor& command_processor,
                       const RegisterFile& register_file,
                       VulkanRenderTargetCache& render_target_cache,
-                      VkShaderStageFlags guest_shader_vertex_stages);
+                      VkShaderStageFlags guest_shader_vertex_stages,
+                      bool zpd_hybrid_supported);
   ~VulkanPipelineCache();
 
   bool Initialize();
@@ -113,6 +115,10 @@ class VulkanPipelineCache {
 
   void EndSubmission();
   bool IsCreatingPipelines();
+  // Waits for any pipeline creation needed by the current draw path to finish
+  // before state is consumed. This was added so strict ZPD query paths stop
+  // racing pipeline compilation and then blocking work on incomplete state.
+  void AwaitPipelineCompletion();
 
   VulkanShader* LoadShader(xenos::ShaderType shader_type,
                            const uint32_t* host_address, uint32_t dword_count);
@@ -126,10 +132,13 @@ class VulkanPipelineCache {
   SpirvShaderTranslator::Modification GetCurrentVertexShaderModification(
       const Shader& shader,
       Shader::HostVertexShaderType host_vertex_shader_type,
-      uint32_t interpolator_mask, bool ps_param_gen_used) const;
+      xenos::PrimitiveType guest_primitive_type, uint32_t interpolator_mask,
+      bool ps_param_gen_used) const;
   SpirvShaderTranslator::Modification GetCurrentPixelShaderModification(
-      const Shader& shader, uint32_t interpolator_mask,
-      uint32_t param_gen_pos) const;
+      const Shader& shader, uint32_t interpolator_mask, uint32_t param_gen_pos,
+      reg::RB_DEPTHCONTROL normalized_depth_control,
+      uint32_t normalized_color_mask,
+      bool apply_polygon_offset_in_shader) const;
 
   bool EnsureShadersTranslated(VulkanShader::VulkanTranslation* vertex_shader,
                                VulkanShader::VulkanTranslation* pixel_shader);
@@ -139,8 +148,8 @@ class VulkanPipelineCache {
       const PrimitiveProcessor::ProcessingResult& primitive_processing_result,
       reg::RB_DEPTHCONTROL normalized_depth_control,
       uint32_t normalized_color_mask,
-      VulkanRenderTargetCache::RenderPassKey render_pass_key,
-      Pipeline** pipeline_out);
+      VulkanRenderTargetCache::RenderPassKey render_pass_key, bool zpd_total,
+      bool viz_survey, Pipeline** pipeline_out);
 
  private:
   enum class PipelineGeometryShader : uint32_t {
@@ -246,6 +255,13 @@ class VulkanPipelineCache {
     xenos::StencilOp stencil_back_pass_op : 3;           // 3
     xenos::StencilOp stencil_back_depth_fail_op : 3;     // 6
     xenos::CompareFunction stencil_back_compare_op : 3;  // 9
+    // Hybrid occlusion query draw (FBO + shader counting for Total).
+    // Selects counting the depth-only fragment shader
+    // when there's no guest PS.
+    uint32_t zpd_total : 1;  // 10
+    // Survey draw for conditional rendering (FSI + occlusion_query_viz).
+    // Selects the depth-only fragment shader. Surveys don't have a guest PS.
+    uint32_t viz_survey : 1;  // 11
 
     // Filled only for the attachments present in the render pass object.
     PipelineRenderTarget render_targets[xenos::kMaxColorRenderTargets];
@@ -270,12 +286,13 @@ class VulkanPipelineCache {
       }
     };
 
-    static constexpr uint32_t kVersion = 0x20250118;
+    static constexpr uint32_t kVersion = 0x20260920;
   });
 
   // Pipeline storage constants.
   static constexpr uint32_t kPipelineStorageVersionWithoutAPI = 0x20201219;
-  static constexpr uint32_t kPipelineStorageAPIMagicVulkan = 'VLKN';
+  static constexpr fourcc_t kPipelineStorageAPIMagicVulkan =
+      make_fourcc("VLKN");
 
   // Pipeline storage description.
   XEPACKEDSTRUCT(PipelineStoredDescription, {
@@ -312,6 +329,7 @@ class VulkanPipelineCache {
       PipelineGeometryShader type : 2;
       uint32_t interpolator_count : 5;
       uint32_t has_user_clip_planes : 1;
+      uint32_t user_clip_plane_cull : 1;
       uint32_t has_vertex_kill_and : 1;
       uint32_t has_point_size : 1;
       uint32_t has_point_coordinates : 1;
@@ -350,8 +368,8 @@ class VulkanPipelineCache {
       const PrimitiveProcessor::ProcessingResult& primitive_processing_result,
       reg::RB_DEPTHCONTROL normalized_depth_control,
       uint32_t normalized_color_mask,
-      VulkanRenderTargetCache::RenderPassKey render_pass_key,
-      PipelineDescription& description_out) const;
+      VulkanRenderTargetCache::RenderPassKey render_pass_key, bool zpd_total,
+      bool viz_survey, PipelineDescription& description_out) const;
 
   // Whether the pipeline for the given description is supported by the device.
   bool ArePipelineRequirementsMet(const PipelineDescription& description) const;
@@ -362,6 +380,9 @@ class VulkanPipelineCache {
       SpirvShaderTranslator::Modification pixel_shader_modification,
       GeometryShaderKey& key_out);
   VkShaderModule GetGeometryShader(GeometryShaderKey key);
+
+  static bool UsesPerCornerControlPoints(
+      const PipelineDescription& description);
 
   // Get the appropriate tessellation control shader (hull shader) module.
   VkShaderModule GetTessellationControlShader(
@@ -392,6 +413,14 @@ class VulkanPipelineCache {
   const RegisterFile& register_file_;
   VulkanRenderTargetCache& render_target_cache_;
   VkShaderStageFlags guest_shader_vertex_stages_;
+  bool zpd_hybrid_supported_;
+
+  // Cached device float control features for geometry shader creation, so the
+  // built-in geometry shaders run under the same float semantics as the guest
+  // vertex and pixel shaders.
+  bool signed_zero_inf_nan_preserve_float32_ = false;
+  bool denorm_flush_to_zero_float32_ = false;
+  bool rounding_mode_rte_float32_ = false;
 
   // Temporary storage for AnalyzeUcode calls on the processor thread.
   StringBuffer ucode_disasm_buffer_;
@@ -425,8 +454,21 @@ class VulkanPipelineCache {
       geometry_shaders_;
 
   // Empty depth-only pixel shader for writing to depth buffer using fragment
-  // shader interlock when no Xenos pixel shader provided.
+  // shader interlock when no Xenos pixel shader provided, and for keeping FBO
+  // draws that write nothing rasterized for occlusion queries.
   VkShaderModule depth_only_fragment_shader_ = VK_NULL_HANDLE;
+
+  // Substitute depth-only pixel shaders that perform float24 conversion of the
+  // rasterizer's depth, bound for guest depth-only draws when in-PS float24
+  // conversion is active and the depth buffer is D24FS8. Mirrors the DXBC
+  // backend's float24_{truncate,round}_ps.
+  VkShaderModule float24_truncate_fragment_shader_ = VK_NULL_HANDLE;
+  VkShaderModule float24_round_fragment_shader_ = VK_NULL_HANDLE;
+
+  VkShaderModule zpd_total_depth_only_fragment_shader_ = VK_NULL_HANDLE;
+  VkShaderModule zpd_total_float24_truncate_fragment_shader_ = VK_NULL_HANDLE;
+  VkShaderModule zpd_total_float24_round_fragment_shader_ = VK_NULL_HANDLE;
+  VkShaderModule viz_survey_depth_only_fragment_shader_ = VK_NULL_HANDLE;
 
   // Placeholder pixel shader for pipeline hot-swap to reduce stutter.
   // Outputs transparent black while the real shader compiles in background.

@@ -45,10 +45,6 @@ class SigninUI final : public XamDialog {
   uint8_t chosen_slots_[XUserMaxUserCount] = {};
   uint64_t chosen_xuids_[XUserMaxUserCount] = {};
 
-  bool creating_profile_ = false;
-  bool live_enabled_profile_ = true;
-  char gamertag_[16] = "";
-
   CreateProfileUIArgs create_profile_args_;
 };
 

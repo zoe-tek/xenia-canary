@@ -34,9 +34,7 @@ class Win32Window : public Window {
               uint32_t desired_logical_width, uint32_t desired_logical_height);
   ~Win32Window() override;
 
-  // Will be null if the window hasn't been successfully opened yet, or has been
-  // closed.
-  HWND hwnd() const { return hwnd_; }
+  void* GetNativeHandle() const override { return hwnd_; }
 
   uint32_t GetMediumDpi() const override;
 
@@ -48,6 +46,7 @@ class Win32Window : public Window {
 
   void ApplyNewFullscreen() override;
   void ApplyNewTitle() override;
+  void ApplyNewDesiredLogicalSize() override;
   void LoadAndApplyIcon(const void* buffer, size_t size,
                         bool can_apply_state_in_current_phase) override;
   void ApplyNewMainMenu(MenuItem* old_main_menu) override;
@@ -76,7 +75,8 @@ class Win32Window : public Window {
 
   void ApplyFullscreenEntry(WindowDestructionReceiver& destruction_receiver);
 
-  void HandleSizeUpdate(WindowDestructionReceiver& destruction_receiver);
+  void HandleSizeUpdate(WindowDestructionReceiver& destruction_receiver,
+                        DWORD cause_action);
   // For updating multiple factors that may influence the window size at once,
   // without handling WM_SIZE multiple times (that may not only result in wasted
   // handling, but also in the state potentially changed to an inconsistent one

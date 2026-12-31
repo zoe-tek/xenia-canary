@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <thread>
 
 #include "third_party/disruptorplus/include/disruptorplus/multi_threaded_claim_strategy.hpp"
 #include "third_party/disruptorplus/include/disruptorplus/ring_buffer.hpp"
@@ -65,6 +67,7 @@ DEFINE_int32(
 
 namespace dp = disruptorplus;
 using namespace xe::literals;
+using namespace std::chrono_literals;
 
 namespace xe {
 
@@ -74,6 +77,7 @@ Logger* logger_ = nullptr;
 
 struct LogLine {
   size_t buffer_length;
+  uint64_t timestamp_ms;  // wall-clock (system_clock) ms, captured at log time
   uint32_t thread_id;
   uint16_t _pad_0;  // (2b) padding
   bool terminate;
@@ -84,7 +88,9 @@ thread_local char thread_log_buffer_[64_KiB];
 
 FileLogSink::~FileLogSink() {
   if (file_) {
+    WriteBuffer();
     fflush(file_);
+
     if (owns_file_) {
       fclose(file_);
     }
@@ -92,15 +98,35 @@ FileLogSink::~FileLogSink() {
 }
 
 void FileLogSink::Write(const char* buf, size_t size) {
-  if (file_) {
-    fwrite(buf, 1, size, file_);
+  if (!file_) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lock(buffer_mutex_);
+  buffer_.append(buf, size);
+
+  if (buffer_.size() >= kBufferSize) {
+    WriteBuffer();
   }
 }
 
 void FileLogSink::Flush() {
-  if (file_) {
-    fflush(file_);
+  if (!file_) {
+    return;
   }
+
+  std::lock_guard<std::mutex> lock(buffer_mutex_);
+  WriteBuffer();
+  fflush(file_);
+}
+
+void FileLogSink::WriteBuffer() {
+  if (buffer_.empty()) {
+    return;
+  }
+
+  fwrite(buffer_.data(), 1, buffer_.size(), file_);
+  buffer_.clear();
 }
 
 void DebugPrintLogSink::Write(const char* buf, size_t size) {
@@ -240,13 +266,22 @@ class Logger {
     sinks_.push_back(std::move(sink));
   }
 
+  void FlushAllSinks() {
+    for (const auto& sink : sinks_) {
+      sink->Flush();
+    }
+  }
+
  private:
   static constexpr size_t kBufferSize = 8_MiB;
-  uint8_t buffer_[kBufferSize];
+  uint8_t buffer_[kBufferSize] = {};
 
   static constexpr size_t kBlockSize = 256;
   static constexpr size_t kBlockCount = kBufferSize / kBlockSize;
   static constexpr size_t kBlockIndexMask = kBlockCount - 1;
+
+  static constexpr size_t kMaxLineLength = kBufferSize / 2 - sizeof(LogLine);
+  static constexpr size_t kMaxBatchBlockCount = kBlockCount / 2;
 
   static const size_t kClaimStrategyFootprint =
       sizeof(std::atomic<dp::sequence_t>[kBlockCount]);
@@ -287,11 +322,15 @@ class Logger {
       // many blocks needed for at least one log line.
       auto next_range = dp::sequence_range(next_sequence, desired_count);
 
-      claim_strategy_.wait_until_published(next_range.last(), last_sequence);
+      const dp::sequence_t published = claim_strategy_.wait_until_published(
+          next_range.last(), last_sequence);
+
+      const size_t available_count = std::min(
+          static_cast<size_t>(dp::difference(published, next_sequence) + 1),
+          kMaxBatchBlockCount);
+      auto available_range = dp::sequence_range(next_sequence, available_count);
 
       size_t read_count = 0;
-      auto available_range = next_range;
-      auto available_count = available_range.size();
 
       rb.set_write_offset(BlockOffset(available_range.end()));
 
@@ -313,6 +352,12 @@ class Logger {
           i += needed_count;
 
           if (line.prefix_char) {
+            // Unix epoch (UTC) milliseconds ahead of the prefix so log lines can
+            // be correlated across instances / packet captures.
+            char ts_prefix[24];
+            auto ts_res = fmt::format_to_n(ts_prefix, sizeof(ts_prefix), "{} ",
+                                           line.timestamp_ms);
+            Write(ts_prefix, static_cast<size_t>(ts_res.out - ts_prefix));
             char prefix[] = {
                 line.prefix_char,
                 '>',
@@ -382,9 +427,7 @@ class Logger {
         desired_count = 1;
 
         if (cvars::flush_log) {
-          for (const auto& sink : sinks_) {
-            sink->Flush();
-          }
+          FlushAllSinks();
         }
 
         idle_loops = 0;
@@ -403,6 +446,8 @@ class Logger {
   void AppendLine(uint32_t thread_id, const char prefix_char,
                   const char* buffer_data, size_t buffer_length,
                   bool terminate = false) {
+    buffer_length = std::min(buffer_length, kMaxLineLength);
+
     size_t count = BlockCount(sizeof(LogLine) + buffer_length);
 
     auto range = claim_strategy_.claim(count);
@@ -417,6 +462,10 @@ class Logger {
     line.thread_id = thread_id;
     line.prefix_char = prefix_char;
     line.terminate = terminate;
+    line.timestamp_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
 
     rb.Write(&line, sizeof(LogLine));
     if (buffer_length) {
@@ -424,6 +473,51 @@ class Logger {
     }
 
     claim_strategy_.publish(range);
+  }
+
+  // Non-blocking append: claim ring-buffer space WITHOUT waiting. If the buffer
+  // is full, drop the line (return false) instead of spin-waiting like
+  // AppendLine -- for callers that must never stall on logging (e.g. a network
+  // service thread). try_claim may grant FEWER blocks than requested; the
+  // granted slots are still claimed and MUST be published or the consumer
+  // stalls, so we truncate the payload to fit. The LogLine header is < one
+  // block, so at least the header always fits. Returns true only if the whole
+  // line was queued (false = dropped or truncated).
+  bool TryAppendLine(uint32_t thread_id, const char prefix_char,
+                     const char* buffer_data, size_t buffer_length) {
+    const size_t want = BlockCount(sizeof(LogLine) + buffer_length);
+
+    dp::sequence_range range;
+    if (!claim_strategy_.try_claim(want, range) || range.size() == 0) {
+      return false;  // no room -> drop, nothing claimed
+    }
+
+    const size_t granted_bytes = range.size() * kBlockSize;
+    const size_t avail_payload = granted_bytes - sizeof(LogLine);
+    const size_t write_len =
+        buffer_length < avail_payload ? buffer_length : avail_payload;
+
+    RingBuffer rb(buffer_, kBufferSize);
+    rb.set_write_offset(BlockOffset(range.first()));
+    rb.set_read_offset(BlockOffset(range.end()));
+
+    LogLine line = {};
+    line.buffer_length = write_len;
+    line.thread_id = thread_id;
+    line.prefix_char = prefix_char;
+    line.terminate = false;
+    line.timestamp_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+
+    rb.Write(&line, sizeof(LogLine));
+    if (write_len) {
+      rb.Write(buffer_data, write_len);
+    }
+
+    claim_strategy_.publish(range);
+    return write_len == buffer_length;
   }
 };
 
@@ -444,6 +538,14 @@ void InitializeLogging(const std::string_view app_name) {
     auto file_name = fmt::format("{}.log", app_name);
     auto file_path = xe::filesystem::GetExecutableFolder() / file_name;
     log_file = xe::filesystem::OpenFile(file_path, "wt");
+
+    if (!log_file) {
+      auto user_folder = xe::filesystem::GetUserFolder() / "Xenia";
+
+      if (!xe::filesystem::CreateFolder(user_folder)) {
+        log_file = xe::filesystem::OpenFile(user_folder / file_name, "wt");
+      }
+    }
   } else {
     xe::filesystem::CreateParentFolder(cvars::log_file);
     log_file = xe::filesystem::OpenFile(cvars::log_file, "wt");
@@ -466,6 +568,15 @@ void ShutdownLogging() {
 
   logger->~Logger();
   memory::AlignedFree(logger);
+}
+
+void FlushLog() {
+  if (!logger_) {
+    return;
+  }
+
+  xe::threading::Sleep(10ms);
+  logger_->FlushAllSinks();
 }
 
 static int g_saved_loglevel = static_cast<int>(LogLevel::Disabled);
@@ -492,25 +603,62 @@ void logging::internal::AppendLogLine(LogLevel log_level,
   if (!logger_ || !ShouldLog(log_level) || !written) {
     return;
   }
+  if (written > sizeof(thread_log_buffer_)) {
+    // fmt::format_to_n reports the untruncated length.
+    constexpr std::string_view kTruncated = "... [truncated]\n";
+    written = sizeof(thread_log_buffer_);
+    std::memcpy(thread_log_buffer_ + written - kTruncated.size(),
+                kTruncated.data(), kTruncated.size());
+  }
   logger_->AppendLine(xe::threading::current_thread_id(), prefix_char,
                       thread_log_buffer_, written);
 }
 
 void logging::AppendLogLine(LogLevel log_level, const char prefix_char,
                             const std::string_view str, uint32_t log_mask) {
-  if (!ShouldLog(log_level, log_mask) || !str.size()) {
+  if (!logger_ || !ShouldLog(log_level, log_mask) || !str.size()) {
     return;
   }
   logger_->AppendLine(xe::threading::current_thread_id(), prefix_char,
                       str.data(), str.size());
 }
 
+static std::mutex fatal_error_handler_mutex_;
+static FatalErrorHandler fatal_error_handler_;
+
+void SetFatalErrorHandler(FatalErrorHandler handler) {
+  std::lock_guard<std::mutex> lock(fatal_error_handler_mutex_);
+  fatal_error_handler_ = std::move(handler);
+}
+
+bool logging::AppendLogLineNoBlock(LogLevel log_level, const char prefix_char,
+                                   const std::string_view str,
+                                   uint32_t log_mask) {
+  if (!logger_ || !ShouldLog(log_level, log_mask) || !str.size()) {
+    return false;
+  }
+  return logger_->TryAppendLine(xe::threading::current_thread_id(), prefix_char,
+                                str.data(), str.size());
+}
+
 void FatalError(const std::string_view str) {
   logging::AppendLogLine(LogLevel::Error, 'x', str);
 
-  if (!xe::has_console_attached()) {
-    ShowSimpleMessageBox(SimpleMessageBoxType::Error, str);
+  FatalErrorHandler handler;
+
+  {
+    std::lock_guard<std::mutex> lock(fatal_error_handler_mutex_);
+    handler = fatal_error_handler_;
   }
+
+  // On its own thread, as the failing one may be short of host stack
+  std::thread message_thread([str, &handler] {
+    if (!handler || !handler(str)) {
+      ShowSimpleMessageBox(SimpleMessageBoxType::Error, str);
+    }
+  });
+
+  message_thread.join();
 
   ShutdownLogging();
 
@@ -518,7 +666,8 @@ void FatalError(const std::string_view str) {
   // Throw an error that can be reported to the developers via the store.
   std::abort();
 #else
-  std::exit(EXIT_FAILURE);
+  // Skips static destructors, which would race the still running threads
+  std::quick_exit(EXIT_FAILURE);
 #endif  // XE_PLATFORM_ANDROID
 }
 

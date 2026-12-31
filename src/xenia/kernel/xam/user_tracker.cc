@@ -8,6 +8,7 @@
  */
 
 #include <algorithm>
+#include <ranges>
 #include <vector>
 
 #include "xenia/emulator.h"
@@ -25,10 +26,6 @@
 #include "xenia/kernel/xam/user_settings.h"
 #include "xenia/kernel/xam/user_tracker.h"
 #include "xenia/kernel/xam/xdbf/gpd_info.h"
-
-DECLARE_int32(user_language);
-
-DECLARE_int32(user_country);
 
 DECLARE_int32(discord_presence_user_index);
 
@@ -185,14 +182,9 @@ void UserTracker::AddTitleToPlayedList(uint64_t xuid) {
   }
 
   const uint32_t title_id = spa_data_->title_id();
-  auto title_gpd = user->games_gpd_.find(title_id);
-  if (title_gpd == user->games_gpd_.end()) {
+  if (!user->games_gpd_.contains(title_id)) {
     user->games_gpd_.emplace(title_id, GpdInfoTitle(title_id));
     UpdateTitleGpdFile();
-  }
-
-  if (!spa_data_->include_in_profile()) {
-    return;
   }
 
   const uint64_t current_time = Clock::QueryGuestSystemTime();
@@ -217,11 +209,37 @@ void UserTracker::RemoveTitleFromPlayedList(uint64_t xuid, uint32_t title_id) {
     return;
   }
 
-  if (user->dashboard_gpd_.RemoveTitle(title_id)) {
-    UpdateSettingValue(xuid, kDashboardID,
-                       UserSettingId::XPROFILE_GAMERCARD_TITLES_PLAYED, -1);
-    FlushUserData(xuid);
+  auto title_data = user->dashboard_gpd_.GetTitleInfo(title_id);
+  if (!title_data) {
+    return;
   }
+
+  // Get the number of achievements and gamer score we got from this title.
+  int32_t gamerscore_earned =
+      static_cast<int32_t>(title_data->gamerscore_earned);
+  int32_t achievements_unlocked =
+      static_cast<int32_t>(title_data->achievements_unlocked);
+
+  // Remove the title's GPD.
+  if (!user->RemoveGpd(title_id)) {
+    return;
+  }
+
+  // Remove the title from dashboard GPD.
+  if (!user->dashboard_gpd_.RemoveTitle(title_id)) {
+    return;
+  }
+
+  // Lower the profile's stats.
+  UpdateSettingValue(xuid, kDashboardID,
+                     UserSettingId::XPROFILE_GAMERCARD_TITLES_PLAYED, -1);
+  UpdateSettingValue(xuid, kDashboardID, UserSettingId::XPROFILE_GAMERCARD_CRED,
+                     -gamerscore_earned);
+  UpdateSettingValue(xuid, kDashboardID,
+                     UserSettingId::XPROFILE_GAMERCARD_ACHIEVEMENTS_EARNED,
+                     -achievements_unlocked);
+
+  FlushUserData(xuid);
 }
 
 void UserTracker::AddDefaultProperties() {
@@ -378,9 +396,12 @@ std::u16string UserTracker::GetContextLocalizedString(uint64_t xuid,
                                                context->get_data()->data.u32);
 
     if (context_value_string.has_value()) {
-      localized_string = xlast->GetLocalizedString(
-          context_value_string.value(),
-          static_cast<XLanguage>(cvars::user_language));
+      XLanguage desired_language = static_cast<XLanguage>(
+          kernel_state()->xconfig()->ReadSetting<uint32_t>(
+              XCONFIG_USER_CATEGORY, XCONFIG_USER_LANGUAGE));
+
+      localized_string = xlast->GetLocalizedString(context_value_string.value(),
+                                                   desired_language);
     }
   }
 
@@ -407,9 +428,12 @@ std::u16string UserTracker::GetContextGameModeLocalizedString(
         gamemode_query->GetGameModeStringID(context->get_data()->data.u32);
 
     if (gamemode_value_string.has_value()) {
+      XLanguage desired_language = static_cast<XLanguage>(
+          kernel_state()->xconfig()->ReadSetting<uint32_t>(
+              XCONFIG_USER_CATEGORY, XCONFIG_USER_LANGUAGE));
+
       localized_string = xlast->GetLocalizedString(
-          gamemode_value_string.value(),
-          static_cast<XLanguage>(cvars::user_language));
+          gamemode_value_string.value(), desired_language);
     }
   }
 
@@ -538,8 +562,12 @@ std::u16string UserTracker::GetPropertyDescription(uint32_t id) const {
     util::XLast* xlast =
         kernel_state()->emulator()->game_info_database()->GetXLast();
 
-    std::u16string localized_string = xlast->GetLocalizedString(
-        property_data->string_id, static_cast<XLanguage>(cvars::user_language));
+    XLanguage desired_language =
+        static_cast<XLanguage>(kernel_state()->xconfig()->ReadSetting<uint32_t>(
+            XCONFIG_USER_CATEGORY, XCONFIG_USER_LANGUAGE));
+
+    std::u16string localized_string =
+        xlast->GetLocalizedString(property_data->string_id, desired_language);
 
     insert_tidy_string(localized_string);
 
@@ -580,7 +608,7 @@ std::u16string UserTracker::GetPropertyDescription(uint32_t id) const {
 
 // Privates
 bool UserTracker::IsUserTracked(uint64_t xuid) const {
-  return tracked_xuids_.find(xuid) != tracked_xuids_.cend();
+  return tracked_xuids_.contains(xuid);
 }
 
 std::optional<TitleInfo> UserTracker::GetUserTitleInfo(
@@ -662,10 +690,10 @@ std::vector<TitleInfo> UserTracker::GetPlayedTitles(uint64_t xuid) const {
     played_titles.push_back(info);
   }
 
-  std::sort(played_titles.begin(), played_titles.end(),
-            [](const TitleInfo& first, const TitleInfo& second) {
-              return first.last_played > second.last_played;
-            });
+  std::ranges::sort(played_titles,
+                    [](const TitleInfo& first, const TitleInfo& second) {
+                      return first.last_played > second.last_played;
+                    });
 
   return played_titles;
 }
@@ -729,7 +757,8 @@ void UserTracker::UpdateTitleGpdFile() {
     }
 
     auto user_language = spa_data_->GetExistingLanguage(
-        static_cast<XLanguage>(cvars::user_language));
+        static_cast<XLanguage>(kernel_state()->xconfig()->ReadSetting<uint32_t>(
+            kernel::XCONFIG_USER_CATEGORY, kernel::XCONFIG_USER_LANGUAGE)));
 
     // First add achievements because of lowest ID
     for (const auto& entry : spa_data_->GetAchievements()) {
@@ -827,6 +856,10 @@ std::span<const uint8_t> UserTracker::GetAchievementIcon(
 }
 
 void UserTracker::AddProperty(const uint64_t xuid, const Property* property) {
+  if (!spa_data_) {
+    return;
+  }
+
   auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
   if (!user) {
     return;
@@ -863,11 +896,12 @@ void UserTracker::AddProperty(const uint64_t xuid, const Property* property) {
     }
   }
 
-  auto entry = std::find_if(user->properties_.begin(), user->properties_.end(),
-                            [property_id](const Property& property_data) {
-                              return property_data.GetPropertyId().value ==
-                                     property_id.value;
-                            });
+  std::lock_guard prop_lock(user->prop_mutex);
+
+  auto entry = std::ranges::find_if(
+      user->properties_, [property_id](const Property& property_data) {
+        return property_data.GetPropertyId().value == property_id.value;
+      });
 
   if (entry != user->properties_.end()) {
     *entry = *property;
@@ -887,11 +921,13 @@ X_STATUS UserTracker::GetProperty(const uint64_t xuid, uint32_t* property_size,
   *property_size = 0;
   const auto& property_id = property->property_id;
 
-  const auto entry =
-      std::find_if(user->properties_.cbegin(), user->properties_.cend(),
-                   [property_id](const Property& property_data) {
-                     return property_data.GetPropertyId().value == property_id;
-                   });
+  std::lock_guard prop_lock(user->prop_mutex);
+
+  const auto entry = std::ranges::find_if(
+      std::as_const(user->properties_),
+      [property_id](const Property& property_data) {
+        return property_data.GetPropertyId().value == property_id;
+      });
 
   if (entry == user->properties_.cend()) {
     return X_E_INVALIDARG;
@@ -915,11 +951,12 @@ const Property* UserTracker::GetProperty(const uint64_t xuid,
     return nullptr;
   }
 
-  const auto entry =
-      std::find_if(user->properties_.cbegin(), user->properties_.cend(),
-                   [id](const Property& property_data) {
-                     return property_data.GetPropertyId().value == id;
-                   });
+  std::lock_guard prop_lock(user->prop_mutex);
+
+  const auto entry = std::ranges::find_if(
+      std::as_const(user->properties_), [id](const Property& property_data) {
+        return property_data.GetPropertyId().value == id;
+      });
 
   if (entry == user->properties_.cend()) {
     return nullptr;
@@ -959,6 +996,24 @@ std::optional<UserSetting> UserTracker::GetSetting(UserProfile* user,
   return UserSetting::GetDefaultSetting(setting_id);
 }
 
+std::vector<UserSettingId> UserTracker::GetSettingIds(UserProfile* user,
+                                                      uint32_t title_id) const {
+  const auto gpd = user->GetGpd(title_id);
+  if (!gpd) {
+    return {};
+  }
+
+  const auto settings_ids_view =
+      gpd->GetSettingIds() | std::views::transform([](uint32_t id) {
+        return static_cast<xam::UserSettingId>(id);
+      });
+
+  const std::vector<xam::UserSettingId> settings_ids(settings_ids_view.begin(),
+                                                     settings_ids_view.end());
+
+  return settings_ids;
+}
+
 bool UserTracker::GetUserSetting(uint64_t xuid, uint32_t title_id,
                                  uint32_t setting_id,
                                  X_USER_PROFILE_SETTING* setting_ptr,
@@ -979,8 +1034,106 @@ bool UserTracker::GetUserSetting(uint64_t xuid, uint32_t title_id,
   return true;
 }
 
+std::pair<uint32_t, uint32_t> UserTracker::GetUserSubscriptionData(
+    UserProfile* user) const {
+  std::pair<uint32_t, uint32_t> data;
+  if (const auto setting = GetSetting(
+          user, kDashboardID,
+          static_cast<uint32_t>(
+              UserSettingId::XPROFILE_SUBSCRIPTION_TYPE_LENGTH_IN_MONTHS))) {
+    data.first = std::get<int32_t>(setting->get_host_data());
+  } else {
+    data.first = 0;
+  }
+
+  if (const auto setting =
+          GetSetting(user, kDashboardID,
+                     static_cast<uint32_t>(
+                         UserSettingId::XPROFILE_SUBSCRIPTION_PAYMENT_TYPE))) {
+    data.second = std::get<int32_t>(setting->get_host_data());
+  } else {
+    data.second = 0;
+  }
+
+  return data;
+}
+
+uint32_t UserTracker::GetUserPreferenceData(UserProfile* user) const {
+  uint32_t data;
+  if (const auto setting = GetSetting(
+          user, kDashboardID,
+          static_cast<uint32_t>(UserSettingId::XPROFILE_USER_PREFERENCES))) {
+    data = std::get<int32_t>(setting->get_host_data());
+  } else {
+    data = 0;
+  }
+
+  return data;
+}
+
+X_HRESULT UserTracker::ReadUserPreference(uint64_t xuid, uint32_t mask,
+                                          uint32_t& value) const {
+  const auto written_bit = GetUserPreferenceWrittenBit(mask);
+  if (!written_bit) {
+    return X_E_INVALIDARG;
+  }
+
+  auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+  if (!user) {
+    return X_E_NO_SUCH_USER;
+  }
+
+  value = GetUserPreferenceData(user) & mask;
+
+  if (*written_bit) {
+    if ((value & *written_bit) != *written_bit) {
+      return static_cast<X_HRESULT>(1);  // S_FALSE
+    }
+    value &= ~*written_bit;
+  }
+
+  return X_E_SUCCESS;
+}
+
+X_HRESULT UserTracker::WriteUserPreference(uint64_t xuid, uint32_t mask,
+                                           uint32_t value) {
+  const auto written_bit = GetUserPreferenceWrittenBit(mask);
+  if (!written_bit) {
+    return X_E_INVALIDARG;
+  }
+
+  if ((mask | value) != mask || (value & *written_bit)) {
+    return X_E_INVALIDARG;
+  }
+
+  auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+  if (!user) {
+    return X_E_NO_SUCH_USER;
+  }
+
+  const uint32_t preferences = GetUserPreferenceData(user);
+  const uint32_t new_preferences = (preferences & ~mask) | value | *written_bit;
+
+  const UserSetting setting(UserSettingId::XPROFILE_USER_PREFERENCES,
+                            static_cast<int32_t>(new_preferences));
+
+  UpsertSetting(xuid, kDashboardID, &setting);
+
+  const uint8_t user_index = kernel_state()
+                                 ->xam_state()
+                                 ->profile_manager()
+                                 ->GetUserIndexAssignedToProfile(xuid);
+
+  if (user_index < XUserMaxUserCount) {
+    kernel_state()->BroadcastNotification(
+        kXNotificationSystemProfileSettingChanged, 1 << user_index);
+  }
+
+  return X_E_SUCCESS;
+}
+
 void UserTracker::UpdateContext(uint64_t xuid, uint32_t id, uint32_t value) {
-  if (!IsUserTracked(xuid)) {
+  if (!spa_data_ || !IsUserTracked(xuid)) {
     return;
   }
 
@@ -998,12 +1151,13 @@ void UserTracker::UpdateContext(uint64_t xuid, uint32_t id, uint32_t value) {
     return;
   }
 
-  const auto entry =
-      std::find_if(user->properties_.begin(), user->properties_.end(),
-                   [id](const Property& property_data) {
-                     return property_data.IsContext() &&
-                            property_data.GetPropertyId().value == id;
-                   });
+  std::lock_guard prop_lock(user->prop_mutex);
+
+  const auto entry = std::ranges::find_if(
+      user->properties_, [id](const Property& property_data) {
+        return property_data.IsContext() &&
+               property_data.GetPropertyId().value == id;
+      });
 
   if (entry != user->properties_.cend()) {
     *entry = Property(id, value);
@@ -1015,7 +1169,7 @@ void UserTracker::UpdateContext(uint64_t xuid, uint32_t id, uint32_t value) {
 
 std::optional<uint32_t> UserTracker::GetUserContext(uint64_t xuid,
                                                     uint32_t id) const {
-  if (!IsUserTracked(xuid)) {
+  if (!spa_data_ || !IsUserTracked(xuid)) {
     return std::nullopt;
   }
 
@@ -1029,9 +1183,10 @@ std::optional<uint32_t> UserTracker::GetUserContext(uint64_t xuid,
     return std::nullopt;
   }
 
-  const auto entry = std::find_if(
-      user->properties_.cbegin(), user->properties_.cend(),
-      [id](const Property& property_data) {
+  std::lock_guard prop_lock(user->prop_mutex);
+
+  const auto entry = std::ranges::find_if(
+      std::as_const(user->properties_), [id](const Property& property_data) {
         return property_data.get_type() == X_USER_DATA_TYPE::CONTEXT &&
                property_data.GetPropertyId().value == id;
       });
@@ -1073,6 +1228,8 @@ std::vector<AttributeKey> UserTracker::GetUserContextIds(uint64_t xuid) const {
 
   std::vector<AttributeKey> entries;
 
+  std::lock_guard prop_lock(user->prop_mutex);
+
   for (const auto& property : user->properties_) {
     if (!property.IsContext()) {
       continue;
@@ -1092,6 +1249,8 @@ std::vector<AttributeKey> UserTracker::GetUserPropertyIds(uint64_t xuid) const {
   if (!user) {
     return {};
   }
+
+  std::lock_guard prop_lock(user->prop_mutex);
 
   std::vector<AttributeKey> entries;
 
@@ -1701,6 +1860,174 @@ void UserTracker::StopPeriodicMaintenance(uint64_t xuid) const {
   if (user->GetPeriodicMaintenanceTask()) {
     XELOGD(fmt::format("Stopped Periodic Maintenance: {:016X}", xuid));
     user->SetPeriodicMaintenanceTask({});
+  }
+}
+
+void UserTracker::SetupDefaultProfileSettings(uint64_t xuid) {
+  auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
+  if (!user) {
+    return;
+  }
+
+  // TODO:
+  // We should properly set the flags for:
+  // XPROFILE_PERMISSIONS
+  // XPROFILE_USER_PREFERENCES
+
+  const int32_t controller_vibration = 3;
+  const int32_t gamercard_region = user->GetCountry();
+  const int32_t voice_volume = 100;
+  const int32_t messenger_signup_state = 1;
+  const int32_t save_windows_live_password = 1;
+  const int32_t show_buddies = 1;
+  const int32_t email_format = 2;
+
+  // Int32
+  UserSetting Permissions(UserSettingId::XPROFILE_PERMISSIONS, int32_t(0));
+  UserSetting Y_Axis_Inversion(UserSettingId::XPROFILE_AIM_SENSITIVITY_YAXIS,
+                               int32_t(0));
+  UserSetting Controller_Vibration(
+      UserSettingId::XPROFILE_OPTION_CONTROLLER_VIBRATION,
+      int32_t(controller_vibration));
+  UserSetting Gamercard_Zone(UserSettingId::XPROFILE_GAMERCARD_ZONE,
+                             int32_t(0));
+  UserSetting Gamercard_Region(UserSettingId::XPROFILE_GAMERCARD_REGION,
+                               int32_t(gamercard_region));
+  UserSetting Gamercard_Cred(UserSettingId::XPROFILE_GAMERCARD_CRED,
+                             int32_t(0));
+  UserSetting Vision_Enabled(UserSettingId::XPROFILE_GAMERCARD_HAS_VISION,
+                             int32_t(0));
+  UserSetting Voice_Muted(UserSettingId::XPROFILE_OPTION_VOICE_MUTED,
+                          int32_t(0));
+  UserSetting Voice_Through_Speakers(
+      UserSettingId::XPROFILE_OPTION_VOICE_THRU_SPEAKERS, int32_t(0));
+  UserSetting Voice_Volume(UserSettingId::XPROFILE_OPTION_VOICE_VOLUME,
+                           int32_t(voice_volume));
+  UserSetting Difficulty(UserSettingId::XPROFILE_GAMER_DIFFICULTY, int32_t(0));
+  UserSetting Control_Sensitivity(
+      UserSettingId::XPROFILE_GAMER_CONTROL_SENSITIVITY, int32_t(0));
+  UserSetting Primary_Preferred_Color(
+      UserSettingId::XPROFILE_GAMER_PREFERRED_COLOR_FIRST, int32_t(0));
+  UserSetting Secondary_Preferred_Color(
+      UserSettingId::XPROFILE_GAMER_PREFERRED_COLOR_SECOND, int32_t(0));
+  UserSetting Auto_Aim(UserSettingId::XPROFILE_GAMER_ACTION_AUTO_AIM,
+                       int32_t(0));
+  UserSetting Auto_Center(UserSettingId::XPROFILE_GAMER_ACTION_AUTO_CENTER,
+                          int32_t(0));
+  UserSetting Movement_Control(
+      UserSettingId::XPROFILE_GAMER_ACTION_MOVEMENT_CONTROL, int32_t(0));
+  UserSetting Race_Camera_Location(
+      UserSettingId::XPROFILE_GAMER_RACE_CAMERA_LOCATION, int32_t(0));
+  UserSetting Brake_Control(UserSettingId::XPROFILE_GAMER_RACE_BRAKE_CONTROL,
+                            int32_t(0));
+  UserSetting Accelerator_Control(
+      UserSettingId::XPROFILE_GAMER_RACE_ACCELERATOR_CONTROL, int32_t(0));
+  UserSetting Messenger_Signup_State(
+      UserSettingId::XPROFILE_MESSENGER_SIGNUP_STATE,
+      int32_t(messenger_signup_state));
+  UserSetting Messenger_Auto_Sign_in(
+      UserSettingId::XPROFILE_MESSENGER_AUTO_SIGNIN, int32_t(0));
+  UserSetting Save_Windows_Live_Password(
+      UserSettingId::XPROFILE_SAVE_WINDOWS_LIVE_PASSWORD,
+      int32_t(save_windows_live_password));
+  UserSetting Show_Friends(UserSettingId::XPROFILE_FRIENDSAPP_SHOW_BUDDIES,
+                           int32_t(show_buddies));
+
+  UserSetting Tenure_Level(UserSettingId::XPROFILE_TENURE_LEVEL, int32_t(0));
+  UserSetting Tenure_Milestone(UserSettingId::XPROFILE_TENURE_MILESTONE,
+                               int32_t(0));
+  UserSetting Subscription_Length(
+      UserSettingId::XPROFILE_SUBSCRIPTION_TYPE_LENGTH_IN_MONTHS, int32_t(0));
+  UserSetting Subscription_Payment_Type(
+      UserSettingId::XPROFILE_SUBSCRIPTION_PAYMENT_TYPE, int32_t(0));
+  UserSetting User_Preferences(UserSettingId::XPROFILE_USER_PREFERENCES,
+                               int32_t(0));
+  UserSetting Xbox_One_Gamerscore(UserSettingId::XPROFILE_XBOXONE_GAMERSCORE,
+                                  int32_t(0));
+  UserSetting Email_Format(UserSettingId::WEB_EMAIL_FORMAT,
+                           int32_t(email_format));
+
+  // u16string
+  UserSetting Motto(UserSettingId::XPROFILE_GAMERCARD_MOTTO, std::u16string());
+  UserSetting User_Location(UserSettingId::XPROFILE_GAMERCARD_USER_LOCATION,
+                            std::u16string());
+  UserSetting User_Name(UserSettingId::XPROFILE_GAMERCARD_USER_NAME,
+                        std::u16string());
+  UserSetting User_URL(UserSettingId::XPROFILE_GAMERCARD_USER_URL,
+                       std::u16string());
+  UserSetting User_Bio(UserSettingId::XPROFILE_GAMERCARD_USER_BIO,
+                       std::u16string());
+
+  // Float
+  UserSetting Reputation(UserSettingId::XPROFILE_GAMERCARD_REP, float(0));
+
+  // Binary
+  UserSetting Video_Metadata(UserSettingId::XPROFILE_VIDEO_METADATA,
+                             std::vector<uint8_t>());
+  UserSetting Party_Address(UserSettingId::XPROFILE_GAMERCARD_PARTY_ADDR,
+                            std::vector<uint8_t>());
+  UserSetting Party_Info(UserSettingId::XPROFILE_GAMERCARD_PARTY_INFO,
+                         std::vector<uint8_t>());
+  UserSetting Unknown_Setting_61180050(UserSettingId::XPROFILE_UNK_61180050,
+                                       std::vector<uint8_t>());
+  // UserSetting Avatar_Info_1(UserSettingId::XPROFILE_GAMERCARD_AVATAR_INFO_1,
+  //                           std::vector<uint8_t>());
+
+  // Datetime
+  UserSetting Next_Tenure_Milestone_Date(
+      UserSettingId::XPROFILE_TENURE_NEXT_MILESTONE_DATE, int64_t(0));
+  UserSetting Last_Xbox_Live_Sign_in(UserSettingId::XPROFILE_LAST_LIVE_SIGNIN,
+                                     int64_t(0));
+
+  std::vector<UserSetting> settings;
+
+  settings.push_back(Permissions);
+  settings.push_back(Y_Axis_Inversion);
+  settings.push_back(Gamercard_Zone);
+  settings.push_back(Gamercard_Region);
+  settings.push_back(Gamercard_Cred);
+  settings.push_back(Vision_Enabled);
+  settings.push_back(Voice_Muted);
+  settings.push_back(Voice_Volume);
+  settings.push_back(Control_Sensitivity);
+  settings.push_back(Primary_Preferred_Color);
+  settings.push_back(Secondary_Preferred_Color);
+  settings.push_back(Auto_Aim);
+  settings.push_back(Auto_Center);
+  settings.push_back(Race_Camera_Location);
+  settings.push_back(Brake_Control);
+  settings.push_back(Accelerator_Control);
+  settings.push_back(Messenger_Signup_State);
+  settings.push_back(Messenger_Auto_Sign_in);
+  settings.push_back(Save_Windows_Live_Password);
+  settings.push_back(Show_Friends);
+  settings.push_back(Tenure_Level);
+  settings.push_back(Tenure_Milestone);
+  settings.push_back(Subscription_Length);
+  settings.push_back(Subscription_Payment_Type);
+  settings.push_back(User_Preferences);
+  settings.push_back(Xbox_One_Gamerscore);
+  settings.push_back(Email_Format);
+  settings.push_back(Motto);
+  settings.push_back(User_Location);
+  settings.push_back(User_Name);
+  settings.push_back(User_URL);
+  settings.push_back(User_Bio);
+  settings.push_back(Reputation);
+  settings.push_back(Video_Metadata);
+  settings.push_back(Party_Address);
+  settings.push_back(Party_Info);
+  settings.push_back(Unknown_Setting_61180050);
+  settings.push_back(Next_Tenure_Milestone_Date);
+  settings.push_back(Last_Xbox_Live_Sign_in);
+
+  for (const auto& setting : settings) {
+    std::optional<UserSetting> setting_exists =
+        GetGpdSetting(user, kDashboardID, setting.get_setting_id());
+
+    if (!setting_exists.has_value()) {
+      UpsertSetting(xuid, kDashboardID, &setting);
+    }
   }
 }
 

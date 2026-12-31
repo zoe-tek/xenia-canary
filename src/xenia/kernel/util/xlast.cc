@@ -14,8 +14,8 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/string_util.h"
 #include "xenia/kernel/util/presence_string_builder.h"
-
-DECLARE_int32(user_language);
+#include "xenia/kernel/util/shim_utils.h"
+#include "xenia/kernel/xconfig.h"
 
 namespace xe {
 namespace kernel {
@@ -23,7 +23,7 @@ namespace util {
 
 #pragma region XLastMatchmakingQuery
 
-XLastMatchmakingQuery::XLastMatchmakingQuery() {}
+XLastMatchmakingQuery::XLastMatchmakingQuery() = default;
 XLastMatchmakingQuery::XLastMatchmakingQuery(
     const pugi::xpath_node query_node) {
   node_ = query_node;
@@ -539,9 +539,12 @@ const std::u16string XLast::GetPresenceRawString(
   std::u16string raw_presence = u"";
 
   if (presence_string_id.has_value()) {
+    XLanguage desired_language =
+        static_cast<XLanguage>(kernel_state()->xconfig()->ReadSetting<uint32_t>(
+            XCONFIG_USER_CATEGORY, XCONFIG_USER_LANGUAGE));
+
     raw_presence =
-        GetLocalizedString(presence_string_id.value(),
-                           static_cast<XLanguage>(cvars::user_language));
+        GetLocalizedString(presence_string_id.value(), desired_language);
   }
 
   return raw_presence;

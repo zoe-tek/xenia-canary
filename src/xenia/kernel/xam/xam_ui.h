@@ -22,6 +22,13 @@ namespace xe {
 namespace kernel {
 namespace xam {
 
+// Waits until the UI thread has run the function. Returns false if it won't,
+// also when the game is stopped first.
+bool CallInUIThreadForTitle(std::function<void()> function);
+
+// Lets the guest threads that wait for the UI go on, so they can be stopped.
+void CancelTitleUI();
+
 class XamDialog : public xe::ui::ImGuiDialog {
  public:
   void set_close_callback(std::function<void()> close_callback) {
@@ -32,7 +39,7 @@ class XamDialog : public xe::ui::ImGuiDialog {
   XamDialog(xe::ui::ImGuiDrawer* imgui_drawer)
       : xe::ui::ImGuiDialog(imgui_drawer) {}
 
-  virtual ~XamDialog() {};
+  virtual ~XamDialog();
 
   void OnClose() override {
     if (close_callback_) {
@@ -44,77 +51,9 @@ class XamDialog : public xe::ui::ImGuiDialog {
   std::function<void()> close_callback_ = nullptr;
 };
 
-class MessageBoxDialog : public XamDialog {
- public:
-  MessageBoxDialog(xe::ui::ImGuiDrawer* imgui_drawer, std::string& title,
-                   std::string& description, std::vector<std::string> buttons,
-                   uint32_t default_button)
-      : XamDialog(imgui_drawer),
-        title_(title),
-        description_(description),
-        buttons_(std::move(buttons)),
-        default_button_(default_button),
-        chosen_button_(default_button) {
-    if (!title_.size()) {
-      title_ = "Message Box";
-    }
-  }
-
-  uint32_t chosen_button() const { return chosen_button_; }
-
-  void OnDraw(ImGuiIO& io) override;
-  virtual ~MessageBoxDialog() {}
-
- private:
-  bool has_opened_ = false;
-  std::string title_;
-  std::string description_;
-  std::vector<std::string> buttons_;
-  uint32_t default_button_ = 0;
-  uint32_t chosen_button_ = 0;
-};
-
-class KeyboardInputDialog : public XamDialog {
- public:
-  KeyboardInputDialog(xe::ui::ImGuiDrawer* imgui_drawer, std::string& title,
-                      std::string& description, std::string& default_text,
-                      size_t max_length)
-      : XamDialog(imgui_drawer),
-        title_(title),
-        description_(description),
-        default_text_(default_text),
-        max_length_(max_length),
-        text_buffer_() {
-    if (!title_.size()) {
-      if (!description_.size()) {
-        title_ = "Keyboard Input";
-      } else {
-        title_ = description_;
-        description_ = "";
-      }
-    }
-    text_ = default_text;
-    text_buffer_.resize(max_length);
-    xe::string_util::copy_truncating(text_buffer_.data(), default_text_,
-                                     text_buffer_.size());
-  }
-  virtual ~KeyboardInputDialog() {}
-
-  const std::string& text() const { return text_; }
-  bool cancelled() const { return cancelled_; }
-
-  void OnDraw(ImGuiIO& io) override;
-
- private:
-  bool has_opened_ = false;
-  std::string title_;
-  std::string description_;
-  std::string default_text_;
-  size_t max_length_ = 0;
-  std::vector<char> text_buffer_;
-  std::string text_ = "";
-  bool cancelled_ = true;
-};
+// Gamerpic fallback: the gamertag's initial on a xuid-coloured tile.
+void xeDrawProfileTile(ImDrawList* draw_list, ImVec2 position, float size,
+                       uint64_t xuid, const std::string& gamertag);
 
 bool xeDrawProfileContent(xe::ui::ImGuiDrawer* imgui_drawer,
                           const uint64_t xuid, const uint8_t user_index,

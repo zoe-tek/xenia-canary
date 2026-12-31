@@ -16,6 +16,7 @@
 
 #include "xenia/app/emulator_window.h"
 #include "xenia/app/gamerpic_browser.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/jpeg_utils.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/png_utils.h"
@@ -25,6 +26,8 @@
 #include "xenia/kernel/xam/user_data.h"
 
 using namespace std::chrono_literals;
+
+DECLARE_string(gamerpic_api_address);
 
 namespace xe {
 namespace app {
@@ -191,7 +194,7 @@ void TitleGamerpicBrowser::OnDraw(ImGuiIO& io) {
       }
 
       ImGui::TableNextColumn();
-      std::string lbl_actual_source = "https://xboxgamer.pics/";
+      std::string lbl_actual_source = cvars::gamerpic_api_address;
 
       ImVec2 actual_source_size =
           ImGui::CalcTextSize(lbl_actual_source.c_str());
@@ -477,9 +480,9 @@ void TitleGamerpicBrowser::OnDraw(ImGuiIO& io) {
         if (ImGui::BeginChild(
                 fmt::format("##TitleContainer{:08X}", title.id).c_str(),
                 ImVec2(-1, 30))) {
-          ImGui::SetWindowFontScale(1.1f);
+          ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.1f);
           ImGui::TextWrapped(title.name.c_str());
-          ImGui::SetWindowFontScale(1.0f);
+          ImGui::PopFont();
         }
         ImGui::EndChild();
 
@@ -845,11 +848,11 @@ void TitleGamerpicBrowser::DrawInputTextBoxWithHint(
     switch (on_input_change({buffer, buffer_size})) {
       case TitleIDInputState::NOT_FOUND:
         draw_list->AddRect(input_field_pos, end_pos, IM_COL32(255, 0, 0, 200),
-                           0.0f, 0, 2.0f);
+                           0.0f, 2.0f);
         break;
       case TitleIDInputState::FOUND:
         draw_list->AddRect(input_field_pos, end_pos, IM_COL32(0, 255, 0, 200),
-                           0.0f, 0, 2.0f);
+                           0.0f, 2.0f);
         break;
       case TitleIDInputState::EMPTY:
       default:

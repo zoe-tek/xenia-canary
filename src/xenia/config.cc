@@ -37,9 +37,15 @@ std::filesystem::path config_path;
 std::string game_config_suffix = ".config.toml";
 
 bool sortCvar(cvar::IConfigVar* a, cvar::IConfigVar* b) {
-  if (a->category() < b->category()) return true;
-  if (a->category() > b->category()) return false;
-  if (a->name() < b->name()) return true;
+  if (a->category() < b->category()) {
+    return true;
+  }
+  if (a->category() > b->category()) {
+    return false;
+  }
+  if (a->name() < b->name()) {
+    return true;
+  }
   return false;
 }
 
@@ -73,7 +79,7 @@ void PrintConfigToLog(const std::filesystem::path& file_path) {
     }
 
     // Check if remaining part of line is empty.
-    if (std::all_of(config_line.cbegin(), config_line.cend(), isspace)) {
+    if (std::ranges::all_of(std::as_const(config_line), isspace)) {
       continue;
     }
     // Check if line is a category mark. If it is add new line on start for
@@ -154,7 +160,7 @@ void ReadGameConfig(const std::filesystem::path& file_path) {
 
     const auto config_key_node = config.at_path(config_key);
     if (config_key_node) {
-      config_var->LoadConfigValue(config_key_node.node());
+      config_var->LoadGameConfigValue(config_key_node.node());
     }
   }
   XELOGI("Loaded game config: {}", file_path);
@@ -178,10 +184,16 @@ void SaveConfig() {
       vars.push_back(s.second);
     }
   }
-  std::sort(vars.begin(), vars.end(), [](auto a, auto b) {
-    if (a->category() < b->category()) return true;
-    if (a->category() > b->category()) return false;
-    if (a->name() < b->name()) return true;
+  std::ranges::sort(vars, [](auto a, auto b) {
+    if (a->category() < b->category()) {
+      return true;
+    }
+    if (a->category() > b->category()) {
+      return false;
+    }
+    if (a->name() < b->name()) {
+      return true;
+    }
     return false;
   });
 
@@ -299,6 +311,16 @@ void LoadGameConfig(const std::string_view title_id) {
       game_config_folder / (std::string(title_id) + game_config_suffix);
   if (std::filesystem::exists(game_config_path)) {
     ReadGameConfig(game_config_path);
+  }
+}
+
+void ResetGameConfig() {
+  if (!cvar::ConfigVars) {
+    return;
+  }
+
+  for (const auto& it : *cvar::ConfigVars) {
+    it.second->ResetGameConfigValue();
   }
 }
 

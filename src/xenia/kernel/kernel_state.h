@@ -21,6 +21,7 @@
 #include "xenia/cpu/export_resolver.h"
 #include "xenia/kernel/XLiveAPI.h"
 #include "xenia/kernel/kernel.h"
+#include "xenia/kernel/nui.h"
 #include "xenia/kernel/smc.h"
 #include "xenia/kernel/util/kernel_fwd.h"
 #include "xenia/kernel/util/native_list.h"
@@ -32,6 +33,7 @@
 #include "xenia/kernel/xam/user_profile.h"
 #include "xenia/kernel/xam/xam_state.h"
 #include "xenia/kernel/xam/xdbf/spa_info.h"
+#include "xenia/kernel/xconfig.h"
 #include "xenia/kernel/xevent.h"
 #include "xenia/vfs/virtual_file_system.h"
 
@@ -45,6 +47,10 @@ class Processor;
 
 namespace xe {
 namespace kernel {
+
+namespace test {
+class KernelStateTest;
+}  // namespace test
 
 constexpr fourcc_t kKernelSaveSignature = make_fourcc("KRNL");
 
@@ -97,21 +103,13 @@ struct TerminateNotification {
 // a bit like the timers on KUSER_SHARED on normal win32
 // https://www.geoffchappell.com/studies/windows/km/ntoskrnl/inc/api/ntexapi_x/kuser_shared_data/index.htm
 struct X_TIME_STAMP_BUNDLE {
+  // according to Nukernl these are BE
   uint64_t interrupt_time;
   // i assume system_time is in 100 ns intervals like on win32
   uint64_t system_time;
   uint32_t tick_count;
   uint32_t padding;
 };
-struct X_UNKNOWN_TYPE_REFED {
-  xe::be<uint32_t> field0;
-  xe::be<uint32_t> field4;
-  // this is definitely a LIST_ENTRY?
-  xe::be<uint32_t> points_to_self;  // this field points to itself
-  xe::be<uint32_t>
-      points_to_prior;  // points to the previous field, which points to itself
-};
-static_assert_size(X_UNKNOWN_TYPE_REFED, 16);
 
 struct KernelGuestGlobals {
   X_OBJECT_TYPE ExThreadObjectType;
@@ -126,7 +124,7 @@ struct KernelGuestGlobals {
   X_OBJECT_TYPE ObSymbolicLinkObjectType;
   // a constant buffer that some object types' "unknown_size_or_object" field
   // points to
-  X_UNKNOWN_TYPE_REFED OddObj;
+  X_DISPATCH_HEADER XboxKernelDefaultObject;
   X_KPROCESS idle_process;    // X_PROCTYPE_IDLE. runs in interrupt contexts. is
                               // also the context the kernel starts in?
   X_KPROCESS title_process;   // X_PROCTYPE_TITLE
@@ -145,6 +143,11 @@ struct KernelGuestGlobals {
 
   // if LLE emulating Xam, this is needed or you get an immediate freeze
   X_KEVENT UsbdBootEnumerationDoneEvent;
+  X_KEVENT UsbdDriverLoadRequiredEvent;
+  X_KEVENT StfsDeviceErrorEvent;
+
+  // Every loaded module's loader entry, by InLoadOrderLinks, in load order
+  X_LIST_ENTRY loaded_modules;
 };
 struct DPCImpersonationScope {
   uint8_t previous_irql_;
@@ -182,7 +185,9 @@ class KernelState {
   cpu::Processor* processor() const { return processor_; }
   vfs::VirtualFileSystem* file_system() const { return file_system_; }
 
+  xex2_opt_execution_info* GetExecutionInfo() const;
   uint32_t title_id() const;
+  bool is_title_open() const;
   static bool is_title_system_type(uint32_t title_id);
   XNKEY* title_lan_key() const;
   const std::unique_ptr<xam::SpaInfo> title_xdbf() const;
@@ -192,6 +197,8 @@ class KernelState {
   xam::XamState* xam_state() const { return xam_state_.get(); }
 
   SystemManagementController* smc() const { return smc_.get(); }
+
+  NUIController* nui() const { return nui_.get(); }
 
   xam::AchievementManager* achievement_manager() const {
     return xam_state()->achievement_manager();
@@ -203,6 +210,8 @@ class KernelState {
 
   XmpVolumePatch* xmp_volume_patch() const { return xmp_volume_patch_.get(); }
   void InitXmpVolumePatch();
+
+  XConfig* xconfig() const { return xconfig_.get(); }
 
   XLiveAPI* GetXboxLiveAPI() const;
 
@@ -270,6 +279,9 @@ class KernelState {
   // Terminates a title: Unloads all modules, and kills all guest threads.
   // This DOES NOT RETURN if called from a guest thread!
   void TerminateTitle();
+  // Guest addresses inside allocations owned by host threads, which must
+  // survive the release of title memory.
+  std::vector<uint32_t> GetHostThreadGuestAddresses();
 
   void RegisterThread(XThread* thread);
   void UnregisterThread(XThread* thread);
@@ -282,7 +294,12 @@ class KernelState {
   void UnregisterNotifyListener(XNotifyListener* listener);
   void BroadcastNotification(XNotificationID id, uint32_t data);
 
-  util::NativeList* dpc_list() { return &dpc_list_; }
+  // A DPC waits in a queue for the KPCR it was inserted on and runs once that
+  // KPCR's IRQL drops below DISPATCH_LEVEL. QueueDpc returns false for a DPC
+  // that is already queued, and DequeueDpc whether it was queued.
+  bool QueueDpc(uint32_t pcr, uint32_t dpc);
+  bool DequeueDpc(uint32_t dpc);
+  void RunQueuedDpcs(cpu::ppc::PPCContext* context);
 
   void CompleteOverlapped(uint32_t overlapped_ptr, X_RESULT result);
   void CompleteOverlappedEx(uint32_t overlapped_ptr, X_RESULT result,
@@ -311,6 +328,9 @@ class KernelState {
       uint32_t overlapped_ptr, std::function<void()> pre_callback = nullptr,
       std::function<void()> post_callback = nullptr);
 
+  // Runs fn on the dispatch thread, which has a guest context.
+  void Dispatch(std::function<void()> fn);
+
   bool Save(ByteStream* stream);
   bool Restore(ByteStream* stream);
 
@@ -337,6 +357,11 @@ class KernelState {
   std::array<uint32_t, 0x11> xbdm_counters_address = {};
 
  private:
+  // Object Manager tests use the real kernel without Emulator UI or storage.
+  KernelState(Memory* memory, cpu::Processor* processor,
+              vfs::VirtualFileSystem* file_system);
+  friend class test::KernelStateTest;
+
   void LoadKernelModule(object_ref<KernelModule> kernel_module);
   void InitializeProcess(X_KPROCESS* process, uint32_t type,
                          char priority_class, char default_priority,
@@ -345,16 +370,26 @@ class KernelState {
                          int tls_static_data_address);
   void InitializeKernelGuestGlobals();
 
-  std::vector<xam::XCONTENT_AGGREGATE_DATA> FindTitleUpdate(
+  std::vector<xam::XCONTENT_DATA_INTERNAL> FindTitleUpdate(
       const uint32_t title_id) const;
   const object_ref<UserModule> LoadTitleUpdate(
-      const xam::XCONTENT_AGGREGATE_DATA* title_update,
+      const xam::XCONTENT_DATA_INTERNAL* title_update,
       const object_ref<UserModule> module);
   bool IsPatchSignatureProper(const object_ref<UserModule> title_module,
                               const object_ref<UserModule> patch_module) const;
 
   X_RESULT ApplyTitleUpdate(const object_ref<UserModule> title_module,
                             const object_ref<UserModule> patch_module);
+
+  // Waits for a guest thread that terminated the title to fully exit.
+  void WaitForTerminatingThread();
+  // Waits for threads terminated with the title to exit, leaking the ones that
+  // don't (on POSIX they exit at their next safe point).
+  void WaitForTerminatedThreads(
+      const std::vector<object_ref<XThread>>& threads);
+  // Suspends the guest threads and acquires the global lock once none of them
+  // owns or waits for it, so they can be terminated safely.
+  global_unique_lock_type SuspendGuestThreadsAndLock();
 
   Emulator* emulator_;
   Memory* memory_;
@@ -363,6 +398,8 @@ class KernelState {
   std::unique_ptr<xam::XamState> xam_state_;
   std::unique_ptr<SystemManagementController> smc_;
   std::unique_ptr<XmpVolumePatch> xmp_volume_patch_;
+  std::unique_ptr<XConfig> xconfig_;
+  std::unique_ptr<NUIController> nui_;
 
   KernelVersion kernel_version_;
 
@@ -374,18 +411,24 @@ class KernelState {
   std::vector<object_ref<XNotifyListener>> notify_listeners_;
   bool has_notified_startup_ = false;
   bool has_notified_live_startup_ = false;
+  bool has_notified_xmp_startup_ = false;
   bool has_notified_xparty_ = false;
 
   object_ref<UserModule> executable_module_;
   std::vector<object_ref<KernelModule>> kernel_modules_;
   std::vector<object_ref<UserModule>> user_modules_;
   std::vector<TerminateNotification> terminate_notifications_;
+  // Guest thread that requested title termination, until it has exited.
+  object_ref<XThread> terminating_thread_;
   uint32_t kernel_guest_globals_ = 0;
 
   std::atomic<bool> dispatch_thread_running_;
   object_ref<XHostThread> dispatch_thread_;
+  // The queued DPCs and the KPCRs they wait for, in the order they were queued.
   // Must be guarded by the global critical region.
-  util::NativeList dpc_list_;
+  std::vector<std::pair<uint32_t, uint32_t>> queued_dpcs_;
+  // Lets a drop in IRQL skip the lock when nothing is queued.
+  std::atomic<uint32_t> queued_dpc_count_ = 0;
   std::condition_variable_any dispatch_cond_;
   std::list<std::function<void()>> dispatch_queue_;
 

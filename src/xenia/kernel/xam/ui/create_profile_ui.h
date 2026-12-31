@@ -53,6 +53,8 @@ class CreateProfileUI final : public XamDialog {
   CreateProfileUIArgs create_profile_args_ = {};
 };
 
+void CreateProfileFromArgs(Emulator* emulator, CreateProfileUIArgs& args);
+
 bool xeDrawCreateProfile(xe::ui::ImGuiDrawer* imgui_drawer, Emulator* emulator,
                          CreateProfileUIArgs& args);
 

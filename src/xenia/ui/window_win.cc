@@ -26,14 +26,6 @@
 namespace xe {
 namespace ui {
 
-std::unique_ptr<Window> Window::Create(WindowedAppContext& app_context,
-                                       const std::string_view title,
-                                       uint32_t desired_logical_width,
-                                       uint32_t desired_logical_height) {
-  return std::make_unique<Win32Window>(
-      app_context, title, desired_logical_width, desired_logical_height);
-}
-
 Win32Window::Win32Window(WindowedAppContext& app_context,
                          const std::string_view title,
                          uint32_t desired_logical_width,
@@ -77,7 +69,7 @@ bool Win32Window::OpenImpl() {
   if (!has_registered_class) {
     WNDCLASSEXW wcex;
     wcex.cbSize = sizeof(wcex);
-    wcex.style = CS_HREDRAW | CS_VREDRAW | CS_OWNDC;
+    wcex.style = CS_HREDRAW | CS_VREDRAW | CS_OWNDC | CS_DBLCLKS;
     wcex.lpfnWndProc = Win32Window::WndProcThunk;
     wcex.cbClsExtra = 0;
     wcex.cbWndExtra = 0;
@@ -279,7 +271,7 @@ bool Win32Window::OpenImpl() {
     if (GetClientRect(hwnd_, &shown_client_rect)) {
       OnActualSizeUpdate(uint32_t(shown_client_rect.right),
                          uint32_t(shown_client_rect.bottom),
-                         destruction_receiver);
+                         WindowResizeAction::kManual, destruction_receiver);
       if (destruction_receiver.IsWindowDestroyedOrClosed()) {
         return true;
       }
@@ -424,6 +416,75 @@ void Win32Window::ApplyNewFullscreen() {
       return;
     }
   }
+}
+
+void Win32Window::ApplyNewDesiredLogicalSize() {
+  if (IsFullscreen()) {
+    // Update the placement that will be restored when exiting fullscreen, in
+    // the DPI it was saved with (the exit rescales it if the DPI has changed).
+    pre_fullscreen_normal_client_width_ = ConvertSizeDpi(
+        GetDesiredLogicalWidth(), pre_fullscreen_dpi_, USER_DEFAULT_SCREEN_DPI);
+    pre_fullscreen_normal_client_height_ =
+        ConvertSizeDpi(GetDesiredLogicalHeight(), pre_fullscreen_dpi_,
+                       USER_DEFAULT_SCREEN_DPI);
+
+    RECT window_rect;
+    window_rect.left = 0;
+    window_rect.top = 0;
+    window_rect.right = LONG(pre_fullscreen_normal_client_width_);
+    window_rect.bottom = LONG(pre_fullscreen_normal_client_height_);
+
+    // The non-client area is removed while in fullscreen, use the style that
+    // will be reinstated when exiting it.
+    if (!AdjustWindowRectangle(
+            window_rect, GetWindowLong(hwnd_, GWL_STYLE) | WS_OVERLAPPEDWINDOW,
+            BOOL(GetMainMenu() != nullptr), GetWindowLong(hwnd_, GWL_EXSTYLE),
+            pre_fullscreen_dpi_)) {
+      return;
+    }
+
+    pre_fullscreen_placement_.rcNormalPosition.right =
+        pre_fullscreen_placement_.rcNormalPosition.left +
+        (window_rect.right - window_rect.left);
+    pre_fullscreen_placement_.rcNormalPosition.bottom =
+        pre_fullscreen_placement_.rcNormalPosition.top +
+        (window_rect.bottom - window_rect.top);
+
+    return;
+  }
+
+  // Note that WINDOWPLACEMENT contains workspace coordinates, but only the size
+  // of rcNormalPosition is changed here. If the window is maximized, this only
+  // changes the size it will be restored to.
+  WINDOWPLACEMENT placement;
+  placement.length = sizeof(placement);
+  if (!GetWindowPlacement(hwnd_, &placement)) {
+    return;
+  }
+
+  RECT window_rect;
+  window_rect.left = 0;
+  window_rect.top = 0;
+  window_rect.right = LONG(SizeToPhysical(GetDesiredLogicalWidth()));
+  window_rect.bottom = LONG(SizeToPhysical(GetDesiredLogicalHeight()));
+
+  if (!AdjustWindowRectangle(window_rect)) {
+    return;
+  }
+
+  placement.rcNormalPosition.right =
+      placement.rcNormalPosition.left + (window_rect.right - window_rect.left);
+  placement.rcNormalPosition.bottom =
+      placement.rcNormalPosition.top + (window_rect.bottom - window_rect.top);
+
+  // Don't change the minimized / maximized / normal state.
+  placement.flags = 0;
+  if (placement.showCmd == SW_SHOWMINIMIZED) {
+    placement.showCmd = SW_SHOWMINNOACTIVE;
+  }
+
+  // May send WM_SIZE, which reports the new sizes to the common Window.
+  SetWindowPlacement(hwnd_, &placement);
 }
 
 void Win32Window::ApplyNewTitle() {
@@ -722,7 +783,7 @@ void Win32Window::ApplyFullscreenEntry(
 }
 
 void Win32Window::HandleSizeUpdate(
-    WindowDestructionReceiver& destruction_receiver) {
+    WindowDestructionReceiver& destruction_receiver, DWORD cause_action) {
   if (!hwnd_) {
     // Batched size update ended when the window has already been closed, for
     // instance.
@@ -767,7 +828,10 @@ void Win32Window::HandleSizeUpdate(
   RECT client_rect;
   if (GetClientRect(hwnd_, &client_rect)) {
     OnActualSizeUpdate(uint32_t(client_rect.right),
-                       uint32_t(client_rect.bottom), destruction_receiver);
+                       uint32_t(client_rect.bottom),
+                       cause_action == 0 ? WindowResizeAction::kManual
+                                         : WindowResizeAction::kAutoMaximize,
+                       destruction_receiver);
     if (destruction_receiver.IsWindowDestroyedOrClosed()) {
       return;
     }
@@ -792,7 +856,7 @@ void Win32Window::EndBatchedSizeUpdate(
   // handle the deferred messages twice.
   if (batched_size_update_contained_wm_size_) {
     batched_size_update_contained_wm_size_ = false;
-    HandleSizeUpdate(destruction_receiver);
+    HandleSizeUpdate(destruction_receiver, 0);
     if (destruction_receiver.IsWindowDestroyed()) {
       return;
     }
@@ -841,18 +905,22 @@ bool Win32Window::HandleMouse(UINT message, WPARAM wParam, LPARAM lParam,
   int32_t scroll_y = 0;
   switch (message) {
     case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
     case WM_LBUTTONUP:
       button = MouseEvent::Button::kLeft;
       break;
     case WM_RBUTTONDOWN:
+    case WM_RBUTTONDBLCLK:
     case WM_RBUTTONUP:
       button = MouseEvent::Button::kRight;
       break;
     case WM_MBUTTONDOWN:
+    case WM_MBUTTONDBLCLK:
     case WM_MBUTTONUP:
       button = MouseEvent::Button::kMiddle;
       break;
     case WM_XBUTTONDOWN:
+    case WM_XBUTTONDBLCLK:
     case WM_XBUTTONUP:
       switch (GET_XBUTTON_WPARAM(wParam)) {
         case XBUTTON1:
@@ -889,6 +957,19 @@ bool Win32Window::HandleMouse(UINT message, WPARAM wParam, LPARAM lParam,
     case WM_XBUTTONDOWN:
       OnMouseDown(e, destruction_receiver);
       break;
+    case WM_LBUTTONDBLCLK:
+    case WM_RBUTTONDBLCLK:
+    case WM_MBUTTONDBLCLK:
+    case WM_XBUTTONDBLCLK: {
+      OnMouseDown(e, destruction_receiver);
+
+      if (destruction_receiver.IsWindowDestroyed()) {
+        break;
+      }
+
+      MouseEvent double_click(this, button, client_pos.x, client_pos.y);
+      OnMouseDoubleClick(double_click, destruction_receiver);
+    } break;
     case WM_LBUTTONUP:
     case WM_RBUTTONUP:
     case WM_MBUTTONUP:
@@ -912,10 +993,10 @@ bool Win32Window::HandleMouse(UINT message, WPARAM wParam, LPARAM lParam,
 bool Win32Window::HandleKeyboard(
     UINT message, WPARAM wParam, LPARAM lParam,
     WindowDestructionReceiver& destruction_receiver) {
-  KeyEvent e(this, VirtualKey(wParam), lParam & 0xFFFF,
-             !!(lParam & (LPARAM(1) << 30)), !!(GetKeyState(VK_SHIFT) & 0x80),
-             !!(GetKeyState(VK_CONTROL) & 0x80),
-             !!(GetKeyState(VK_MENU) & 0x80), !!(GetKeyState(VK_LWIN) & 0x80));
+  KeyEvent e(
+      this, VirtualKey(wParam), lParam & 0xFFFF, !!(lParam & (LPARAM(1) << 30)),
+      !!(GetKeyState(VK_SHIFT) & 0x8000), !!(GetKeyState(VK_CONTROL) & 0x8000),
+      !!(GetKeyState(VK_MENU) & 0x8000), !!(GetKeyState(VK_CAPITAL) & 0x1));
   switch (message) {
     case WM_KEYDOWN:
       OnKeyDown(e, destruction_receiver);
@@ -923,9 +1004,22 @@ bool Win32Window::HandleKeyboard(
     case WM_KEYUP:
       OnKeyUp(e, destruction_receiver);
       break;
-    case WM_CHAR:
+    case WM_CHAR: {
+      // Guarantee input driver receives the unicode corresponding to its
+      // virtual key.
+      e.set_virtual_key(VirtualKey::kNone);
+      e.set_unicode(wParam);
+
+      int16_t vk_result = VkKeyScanW(wParam);
+
+      if (vk_result >= 0) {
+        VirtualKey vk = VirtualKey(LOBYTE(vk_result));
+
+        e.set_virtual_key(vk);
+      }
+
       OnKeyChar(e, destruction_receiver);
-      break;
+    } break;
     default:
       break;
   }
@@ -1036,8 +1130,8 @@ LRESULT Win32Window::WndProc(HWND hWnd, UINT message, WPARAM wParam,
           ++path_size;             // Ensure space for the null terminator
           path.resize(path_size);  // Reserve space
           // Only getting first file dropped (other files ignored)
-          path_size =
-              DragQueryFileW(drop_handle, 0, (LPWSTR)&path[0], path_size);
+          path_size = DragQueryFileW(
+              drop_handle, 0, reinterpret_cast<LPWSTR>(&path[0]), path_size);
           if (path_size > 0) {
             path.resize(path_size);  // Will drop the null terminator
             FileDropEvent e(this, xe::to_path(path));
@@ -1064,7 +1158,7 @@ LRESULT Win32Window::WndProc(HWND hWnd, UINT message, WPARAM wParam,
         batched_size_update_contained_wm_size_ = true;
       } else {
         WindowDestructionReceiver destruction_receiver(this);
-        HandleSizeUpdate(destruction_receiver);
+        HandleSizeUpdate(destruction_receiver, wParam);
         if (destruction_receiver.IsWindowDestroyedOrClosed()) {
           break;
         }
@@ -1107,6 +1201,39 @@ LRESULT Win32Window::WndProc(HWND hWnd, UINT message, WPARAM wParam,
         }
       }
     } break;
+    case WM_GETDPISCALEDSIZE: {
+      // By default, the entire window rectangle is scaled linearly, but the
+      // non-client area isn't, so the client area would get a slightly
+      // different size and aspect ratio. Scale only the client area instead.
+      if (IsFullscreen() || IsZoomed(hwnd_)) {
+        break;
+      }
+
+      RECT rect;
+      if (!GetClientRect(hwnd_, &rect)) {
+        break;
+      }
+
+      const UINT new_dpi = UINT(wParam);
+
+      // Rounding to the nearest so moving between monitors back and forth
+      // doesn't gradually change the size.
+      rect.right = ConvertPositionDpi(rect.right, new_dpi, dpi_);
+      rect.bottom = ConvertPositionDpi(rect.bottom, new_dpi, dpi_);
+
+      if (!AdjustWindowRectangle(rect, GetWindowLong(hwnd_, GWL_STYLE),
+                                 BOOL(GetMainMenu() != nullptr),
+                                 GetWindowLong(hwnd_, GWL_EXSTYLE), new_dpi)) {
+        break;
+      }
+
+      auto new_size = reinterpret_cast<SIZE*>(lParam);
+      new_size->cx = rect.right - rect.left;
+      new_size->cy = rect.bottom - rect.top;
+
+      return TRUE;
+    } break;
+
     case WM_DPICHANGED: {
       // Note that for some reason, WM_DPICHANGED is not sent when the window is
       // borderless fullscreen with per-monitor DPI awareness v1.
@@ -1290,13 +1417,6 @@ LRESULT CALLBACK Win32Window::WndProcThunk(HWND hWnd, UINT message,
   return DefWindowProc(hWnd, message, wParam, lParam);
 }
 
-std::unique_ptr<ui::MenuItem> MenuItem::Create(Type type,
-                                               const std::string& text,
-                                               const std::string& hotkey,
-                                               std::function<void()> callback) {
-  return std::make_unique<Win32MenuItem>(type, text, hotkey, callback);
-}
-
 Win32MenuItem::Win32MenuItem(Type type, const std::string& text,
                              const std::string& hotkey,
                              std::function<void()> callback)
@@ -1349,7 +1469,8 @@ void Win32MenuItem::OnChildAdded(MenuItem* generic_child_item) {
           reinterpret_cast<LPCWSTR>(xe::to_utf16(child_item->text()).c_str()));
       break;
     case MenuItem::Type::kSeparator:
-      AppendMenuW(handle_, MF_SEPARATOR, UINT_PTR(child_item->handle_), 0);
+      AppendMenuW(handle_, MF_SEPARATOR, UINT_PTR(child_item->handle_),
+                  nullptr);
       break;
     case MenuItem::Type::kString:
       auto full_name = child_item->text();

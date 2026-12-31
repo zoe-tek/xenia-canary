@@ -8,6 +8,9 @@
  */
 
 #include "xenia/kernel/xam/ui/create_profile_ui.h"
+
+#include <algorithm>
+
 #include "xenia/emulator.h"
 #include "xenia/kernel/XLiveAPI.h"
 #include "xenia/kernel/xam/user_settings.h"
@@ -61,6 +64,83 @@ std::optional<GamerPictureKey> CreateProfileUI::GetDefaultGamerPictureKey() {
   return gamerpic_key;
 }
 
+void CreateProfileFromArgs(Emulator* emulator, CreateProfileUIArgs& args) {
+  auto profile_manager =
+      emulator->kernel_state()->xam_state()->profile_manager();
+
+  // The first profile is signed in automatically.
+  const bool autologin = profile_manager->GetAccountCount() == 0;
+
+  uint32_t reserved_flags = 0;
+
+  if (args.live_enabled) {
+    reserved_flags |= X_XAMACCOUNTINFO::AccountReservedFlags::kLiveEnabled;
+  }
+
+  uint64_t created_profile_xuid = 0;
+
+  if (!profile_manager->CreateProfile(std::string(args.gamertag), autologin,
+                                      args.migration, reserved_flags,
+                                      &created_profile_xuid)) {
+    return;
+  }
+
+  if (args.migration) {
+    emulator->DataMigration(0xB13EBABEBABEBABE);
+  }
+
+  // Update gamerpic on profile creation.
+  // If 4 profiles are signed in then we must sign out last profile in order
+  // to update newly created profile gamerpic.
+  uint64_t last_user_profile_xuid = 0;
+  const uint8_t last_user_index = XUserMaxUserCount - 1;
+
+  if (profile_manager->SignedInProfilesCount() == XUserMaxUserCount) {
+    auto last_user_profile = profile_manager->GetProfile(last_user_index);
+
+    last_user_profile_xuid = last_user_profile->xuid();
+
+    profile_manager->Logout(last_user_index);
+    last_user_profile = nullptr;
+  }
+
+  profile_manager->Login(created_profile_xuid);
+
+  const auto created_user_profile =
+      profile_manager->GetProfile(created_profile_xuid);
+
+  if (args.live_enabled) {
+    kernel_state()
+        ->xam_state()
+        ->user_tracker()
+        ->SetupDefaultProfileSettings(created_profile_xuid);
+  }
+
+  if (args.downloaded_gamerpics.valid() && args.gamerpic_key.has_value()) {
+    const gamerpics_pair gamerpics = args.downloaded_gamerpics.get();
+    const GamerPictureKey key = args.gamerpic_key.value();
+
+    const auto user_tracker = kernel_state()->xam_state()->user_tracker();
+
+    user_tracker->UpdateUserGamerpic(
+        created_user_profile->xuid(), key.GetTitleId(), key.GetBigTileId(),
+        key.GetSmallTileId(), gamerpics.first, gamerpics.second);
+
+    if (!autologin) {
+      const uint8_t created_user_index =
+          emulator->kernel_state()
+              ->xam_state()
+              ->GetUserIndexAssignedToProfileFromXUID(created_profile_xuid);
+
+      profile_manager->Logout(created_user_index);
+    }
+  }
+
+  if (last_user_profile_xuid) {
+    profile_manager->Login(last_user_profile_xuid);
+  }
+}
+
 bool xeDrawCreateProfile(xe::ui::ImGuiDrawer* imgui_drawer, Emulator* emulator,
                          CreateProfileUIArgs& args) {
   auto profile_manager =
@@ -72,13 +152,6 @@ bool xeDrawCreateProfile(xe::ui::ImGuiDrawer* imgui_drawer, Emulator* emulator,
                                   ImGuiWindowFlags_HorizontalScrollbar)) {
     return false;
   }
-
-  const float window_width = ImGui::GetContentRegionAvail().x;
-
-  float btn_height = 25;
-  float btn_width =
-      (window_width * 0.5f) - (ImGui::GetStyle().ItemSpacing.x * 0.5f);
-  ImVec2 half_width_btn = ImVec2(btn_width, btn_height);
 
   if (args.downloaded_gamerpics.valid() &&
       args.downloaded_gamerpics.wait_for(0s) == std::future_status::ready) {
@@ -105,95 +178,55 @@ bool xeDrawCreateProfile(xe::ui::ImGuiDrawer* imgui_drawer, Emulator* emulator,
     ImGui::SetKeyboardFocusHere();
   }
 
-  ImGui::TextUnformatted("Gamertag:");
+  const ImGuiStyle& style = ImGui::GetStyle();
+  const float content_width = std::max(260.0f, ImGui::GetFontSize() * 16.0f);
+  const float row_width =
+      xe::ui::default_image_icon_size.x + style.ItemSpacing.x + content_width;
+  const ImVec2 half_width_button =
+      ImVec2((row_width - style.ItemSpacing.x) * 0.5f, 0.0f);
 
-  const bool enter_pressed =
-      ImGui::InputText("##Gamertag", args.gamertag, sizeof(args.gamertag),
-                       ImGuiInputTextFlags_EnterReturnsTrue);
+  ImGui::TextUnformatted("Gamertag");
+
+  ImGui::SetNextItemWidth(content_width);
+  const bool enter_pressed = ImGui::InputTextWithHint(
+      "##Gamertag", "Enter a gamertag", args.gamertag, sizeof(args.gamertag),
+      ImGuiInputTextFlags_EnterReturnsTrue);
 
   if (ImGui::IsItemEdited() || enter_pressed) {
     args.valid_gamertag =
         profile_manager->IsGamertagValid(std::string(args.gamertag));
   }
 
+  const bool show_error = args.gamertag[0] != '\0' && !args.valid_gamertag;
+  const ImVec4 hint_color = show_error ? ImVec4(1.0f, 0.45f, 0.4f, 1.0f)
+                                       : style.Colors[ImGuiCol_TextDisabled];
+
+  ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + content_width);
+  ImGui::TextColored(hint_color, "%s",
+                     "Up to 15 letters, numbers and single spaces, "
+                     "starting with a letter.");
+  ImGui::PopTextWrapPos();
+
   ImGui::Checkbox("Xbox Live Enabled", &args.live_enabled);
 
   ImGui::EndGroup();
 
+  ImGui::Spacing();
+
   ImGui::BeginDisabled(!args.valid_gamertag);
-  if (ImGui::Button("Create", half_width_btn) ||
-      (enter_pressed && args.valid_gamertag)) {
-    bool autologin = (profile_manager->GetAccountCount() == 0);
-
-    uint32_t reserved_flags = 0;
-
-    if (args.live_enabled) {
-      reserved_flags |= X_XAMACCOUNTINFO::AccountReservedFlags::kLiveEnabled;
-    }
-
-    uint64_t created_profile_xuid = 0;
-
-    bool created = profile_manager->CreateProfile(
-        std::string(args.gamertag), autologin, args.migration, reserved_flags,
-        &created_profile_xuid);
-
-    if (created && args.migration) {
-      emulator->DataMigration(0xB13EBABEBABEBABE);
-    }
-
-    // Update gamerpic on profile creation.
-    // If 4 profiles are signed in then we must sign out last profile in order
-    // to update newly created profile gamerpic.
-    if (created) {
-      uint64_t last_user_profile_xuid = 0;
-      const uint8_t last_user_index = XUserMaxUserCount - 1;
-
-      if (profile_manager->SignedInProfilesCount() == XUserMaxUserCount) {
-        auto last_user_profile = profile_manager->GetProfile(last_user_index);
-
-        last_user_profile_xuid = last_user_profile->xuid();
-
-        profile_manager->Logout(last_user_index);
-        last_user_profile = nullptr;
-      }
-
-      profile_manager->Login(created_profile_xuid);
-
-      const auto created_user_profile =
-          profile_manager->GetProfile(created_profile_xuid);
-
-      if (args.downloaded_gamerpics.valid() && args.gamerpic_key.has_value()) {
-        const gamerpics_pair gamerpics = args.downloaded_gamerpics.get();
-        const GamerPictureKey key = args.gamerpic_key.value();
-
-        const auto user_tracker = kernel_state()->xam_state()->user_tracker();
-
-        user_tracker->UpdateUserGamerpic(
-            created_user_profile->xuid(), key.GetTitleId(), key.GetBigTileId(),
-            key.GetSmallTileId(), gamerpics.first, gamerpics.second);
-
-        if (!autologin) {
-          const uint8_t created_user_index =
-              emulator->kernel_state()
-                  ->xam_state()
-                  ->GetUserIndexAssignedToProfileFromXUID(created_profile_xuid);
-
-          profile_manager->Logout(created_user_index);
-        }
-      }
-
-      if (last_user_profile_xuid) {
-        profile_manager->Login(last_user_profile_xuid);
-      }
-    }
-    std::fill(std::begin(args.gamertag), std::end(args.gamertag), '\0');
-    ImGui::CloseCurrentPopup();
-  }
+  const bool create_pressed = ImGui::Button("Create", half_width_button) ||
+                              (enter_pressed && args.valid_gamertag);
   ImGui::EndDisabled();
   ImGui::SameLine();
+  const bool cancel_pressed = ImGui::Button("Cancel", half_width_button);
 
-  if (ImGui::Button("Cancel", half_width_btn)) {
-    std::fill(std::begin(args.gamertag), std::end(args.gamertag), '\0');
+  if (create_pressed) {
+    CreateProfileFromArgs(emulator, args);
+  }
+
+  if (create_pressed || cancel_pressed) {
+    std::ranges::fill(args.gamertag, '\0');
+    args.valid_gamertag = false;
     ImGui::CloseCurrentPopup();
   }
 

@@ -9,6 +9,7 @@
 
 #include <regex>
 
+#include "xenia/kernel/xam/content_manager.h"
 #include "xenia/kernel/xam/profile_manager.h"
 
 #include "xenia/base/logging.h"
@@ -16,8 +17,8 @@
 #include "xenia/hid/input_system.h"
 #include "xenia/kernel/XLiveAPI.h"
 #include "xenia/kernel/kernel_state.h"
-#include "xenia/kernel/util/crypto_utils.h"
 #include "xenia/kernel/xam/friends_util.h"
+#include "xenia/kernel/xboxkrnl/xboxkrnl_crypt.h"
 #include "xenia/vfs/devices/host_path_device.h"
 
 DEFINE_string(logged_profile_slot_0_xuid, "",
@@ -35,25 +36,26 @@ namespace xam {
 
 bool ProfileManager::DecryptAccountFile(const uint8_t* data,
                                         X_XAMACCOUNTINFO* output, bool devkit) {
-  const uint8_t* key = util::GetXeKey(0x19, devkit);
+  uint8_t* key = const_cast<uint8_t*>(xboxkrnl::XeKeysGetKeyData(0x19, devkit));
   if (!key) {
     return false;  // this shouldn't happen...
   }
 
   // Generate RC4 key from data hash
   uint8_t rc4_key[0x14];
-  util::HmacSha(key, 0x10, data, 0x10, 0, 0, 0, 0, rc4_key, 0x14);
+  xboxkrnl::XeCryptHmacSha_entry(key, 0x10, const_cast<uint8_t*>(data), 0x10,
+                                 nullptr, 0, nullptr, 0, rc4_key, 0x14);
 
   uint8_t dec_data[sizeof(X_XAMACCOUNTINFO) + 8];
 
   // Decrypt data
-  util::RC4(rc4_key, 0x10, data + 0x10, sizeof(dec_data), dec_data,
-            sizeof(dec_data));
+  std::memcpy(dec_data, data + 0x10, sizeof(dec_data));
+  xboxkrnl::XeCryptRc4_entry(rc4_key, 0x10, dec_data, sizeof(dec_data));
 
   // Verify decrypted data against hash
   uint8_t data_hash[0x14];
-  util::HmacSha(key, 0x10, dec_data, sizeof(dec_data), 0, 0, 0, 0, data_hash,
-                0x14);
+  xboxkrnl::XeCryptHmacSha_entry(key, 0x10, dec_data, sizeof(dec_data), nullptr,
+                                 0, nullptr, 0, data_hash, 0x14);
 
   if (std::memcmp(data, data_hash, 0x10) == 0) {
     // Copy account data to output
@@ -66,7 +68,7 @@ bool ProfileManager::DecryptAccountFile(const uint8_t* data,
 
 void ProfileManager::EncryptAccountFile(const X_XAMACCOUNTINFO* input,
                                         uint8_t* output, bool devkit) {
-  const uint8_t* key = util::GetXeKey(0x19, devkit);
+  uint8_t* key = const_cast<uint8_t*>(xboxkrnl::XeKeysGetKeyData(0x19, devkit));
   if (!key) {
     return;  // this shouldn't happen...
   }
@@ -83,23 +85,26 @@ void ProfileManager::EncryptAccountFile(const X_XAMACCOUNTINFO* input,
 
   // Set data hash
   uint8_t data_hash[0x14];
-  util::HmacSha(key, 0x10, output + 0x10, enc_data_size, 0, 0, 0, 0, data_hash,
-                0x14);
+  xboxkrnl::XeCryptHmacSha_entry(key, 0x10, output + 0x10, enc_data_size,
+                                 nullptr, 0, nullptr, 0, data_hash, 0x14);
 
   std::memcpy(output, data_hash, 0x10);
 
   // Generate RC4 key from data hash
   uint8_t rc4_key[0x14];
-  util::HmacSha(key, 0x10, data_hash, 0x10, 0, 0, 0, 0, rc4_key, 0x14);
+  xboxkrnl::XeCryptHmacSha_entry(key, 0x10, data_hash, 0x10, nullptr, 0,
+                                 nullptr, 0, rc4_key, 0x14);
 
   // Encrypt data
-  util::RC4(rc4_key, 0x10, output + 0x10, enc_data_size, output + 0x10,
-            enc_data_size);
+  xboxkrnl::XeCryptRc4_entry(rc4_key, 0x10, output + 0x10, enc_data_size);
 }
 
 ProfileManager::ProfileManager(KernelState* kernel_state,
+                               ContentManager* content_manager,
                                UserTracker* user_tracker)
-    : kernel_state_(kernel_state), user_tracker_(user_tracker) {
+    : kernel_state_(kernel_state),
+      content_manager_(content_manager),
+      user_tracker_(user_tracker) {
   logged_profiles_.clear();
   accounts_.clear();
 
@@ -246,28 +251,70 @@ bool ProfileManager::LoadAccount(const uint64_t xuid) {
   return true;
 }
 
+std::vector<uint8_t> ProfileManager::GetAccountIcon(const uint64_t xuid,
+                                                    const XTileType tile_type) {
+  if (const auto profile = GetProfile(xuid); profile) {
+    const auto icon = profile->GetProfileIcon(tile_type);
+    return {icon.begin(), icon.end()};
+  }
+
+  if (!accounts_.contains(xuid) || !kTileFileNames.contains(tile_type)) {
+    return {};
+  }
+
+  if (!MountProfile(xuid)) {
+    return {};
+  }
+
+  const std::string guest_path = fmt::format(kDefaultMountFormat, xuid) +
+                                 ":\\" + kTileFileNames.at(tile_type);
+
+  std::vector<uint8_t> icon_data;
+
+  xe::vfs::File* file = nullptr;
+  xe::vfs::FileAction action = {};
+  const X_STATUS status = kernel_state_->file_system()->OpenFile(
+      nullptr, guest_path, xe::vfs::FileDisposition::kOpen,
+      xe::vfs::FileAccess::kFileReadData, false, true, &file, &action);
+
+  if (XSUCCEEDED(status) && file && file->entry()) {
+    icon_data.resize(file->entry()->size());
+
+    size_t bytes_read = 0;
+    file->ReadSync(std::span<uint8_t>(icon_data.data(), icon_data.size()), 0,
+                   &bytes_read);
+    file->Destroy();
+
+    icon_data.resize(bytes_read);
+  }
+
+  DismountProfile(xuid);
+  return icon_data;
+}
+
 bool ProfileManager::MountProfile(const uint64_t xuid, std::string mount_path) {
   std::filesystem::path profile_path = GetProfilePath(xuid);
-  if (mount_path.empty()) {
-    mount_path = fmt::format(kDefaultMountFormat, xuid);
-  }
-  mount_path += ':';
+  mount_path =
+      !mount_path.empty() ? mount_path : fmt::format(kDefaultMountFormat, xuid);
 
-  auto device =
-      std::make_unique<vfs::HostPathDevice>(mount_path, profile_path, false);
-  if (!device->Initialize()) {
+  if (!content_manager_->OpenAndMountPackage(profile_path, mount_path)) {
     XELOGE(
         "MountProfile: Unable to mount {} profile; file not found or "
         "corrupted.",
         profile_path);
     return false;
   }
-  return kernel_state_->file_system()->RegisterDevice(std::move(device));
+
+  return true;
 }
 
 bool ProfileManager::DismountProfile(const uint64_t xuid) {
-  return kernel_state_->file_system()->UnregisterDevice(
-      fmt::format(kDefaultMountFormat, xuid) + ':');
+  return content_manager_->CloseContent(
+             fmt::format(kDefaultMountFormat, xuid)) == X_ERROR_SUCCESS;
+}
+
+bool ProfileManager::DismountProfile(const std::string_view mount_path) {
+  return content_manager_->CloseContent(mount_path) == X_ERROR_SUCCESS;
 }
 
 void ProfileManager::Login(const uint64_t xuid, const uint8_t user_index,
@@ -291,9 +338,9 @@ void ProfileManager::Login(const uint64_t xuid, const uint8_t user_index,
   }
 
   // Find if xuid is already logged in. We might want to logout.
-  auto it = std::find_if(
-      logged_profiles_.begin(), logged_profiles_.end(),
-      [xuid](const auto& entry) { return entry.second->xuid() == xuid; });
+  auto it = std::ranges::find_if(logged_profiles_, [xuid](const auto& entry) {
+    return entry.second->xuid() == xuid;
+  });
   if (it != logged_profiles_.end()) {
     Logout(it->first);
   }
@@ -385,7 +432,7 @@ std::vector<uint64_t> ProfileManager::FindProfiles() const {
   auto profiles_directory = xe::filesystem::FilterByName(
       xe::filesystem::ListDirectories(
           kernel_state_->emulator()->content_root()),
-      std::regex("[0-9A-F]{16}"));
+      "[0-9A-F]{16}");
 
   for (const auto& profile : profiles_directory) {
     const std::string profile_xuid = xe::path_to_utf8(profile.name);
@@ -509,11 +556,19 @@ bool ProfileManager::CreateProfile(const std::string gamertag, bool autologin,
                                    uint64_t* out_xuid) {
   const auto xuid = !default_xuid ? GenerateXuid() : 0xB13EBABEBABEBABE;
 
-  if (!std::filesystem::create_directories(GetProfilePath(xuid))) {
+  const auto profile_path = GetProfilePath(xuid);
+  if (!std::filesystem::create_directories(profile_path)) {
     return false;
   }
 
-  if (!MountProfile(xuid)) {
+  XCONTENT_DATA_INTERNAL data{};
+  data.title_id = kDashboardID;
+  data.content_type = XContentType::kProfile;
+  data.xuid = xuid;
+  data.set_file_name(fmt::format("{:016X}", xuid));
+
+  if (!kernel_state_->content_manager()->CreateAndMountPackage(
+          profile_path, fmt::format(kDefaultMountFormat, xuid), data)) {
     return false;
   }
 
@@ -535,11 +590,18 @@ bool ProfileManager::CreateProfile(const X_XAMACCOUNTINFO* account_info,
     xuid = GenerateXuid();
   }
 
-  if (!std::filesystem::create_directories(GetProfilePath(xuid))) {
+  const auto profile_path = GetProfilePath(xuid);
+  if (!std::filesystem::create_directories(profile_path)) {
     return false;
   }
 
-  if (!MountProfile(xuid)) {
+  XCONTENT_DATA_INTERNAL data{};
+  data.title_id = kDashboardID;
+  data.content_type = XContentType::kProfile;
+  data.xuid = xuid;
+
+  if (!kernel_state_->content_manager()->CreateAndMountPackage(
+          profile_path, fmt::format(kDefaultMountFormat, xuid), data)) {
     return false;
   }
 
@@ -561,7 +623,7 @@ bool ProfileManager::CreateAccount(const uint64_t xuid,
   const std::u16string gamertag_u16 = xe::to_utf16(gamertag);
 
   string_util::copy_and_swap_truncating(account.gamertag, gamertag_u16,
-                                        sizeof(account.gamertag));
+                                        xe::countof(account.gamertag));
 
   const bool live_enabled =
       reserved_flags & X_XAMACCOUNTINFO::AccountReservedFlags::kLiveEnabled;
@@ -569,6 +631,7 @@ bool ProfileManager::CreateAccount(const uint64_t xuid,
   account.reserved_flags = reserved_flags;
 
   if (live_enabled) {
+    SetDefaultXboxLiveEnabledAccountSettings(account);
     account.xuid_online = GenerateXuidOnline();
   }
 
@@ -588,6 +651,28 @@ bool ProfileManager::CreateAccount(const uint64_t xuid,
     accounts_.insert({xuid, *account});
   }
   return result;
+}
+
+void ProfileManager::SetDefaultXboxLiveEnabledAccountSettings(
+    X_XAMACCOUNTINFO& account) const {
+  const XOnlineCountry country_id = static_cast<XOnlineCountry>(
+      kernel_state_->xconfig()->ReadSetting<uint8_t>(XCONFIG_USER_CATEGORY,
+                                                     XCONFIG_USER_COUNTRY));
+
+  const XLanguage desired_language =
+      static_cast<XLanguage>(kernel_state_->xconfig()->ReadSetting<uint32_t>(
+          XCONFIG_USER_CATEGORY,
+          XCONFIG_USER_CATEGORY_ENTRIES::XCONFIG_USER_LANGUAGE));
+
+  account.ToggleLiveFlag(true);
+
+  account.SetCountry(country_id);
+  account.SetLanguage(desired_language);
+
+  account.SetSubscriptionTier(
+      X_XAMACCOUNTINFO::AccountSubscriptionTier::kSubscriptionTierGold);
+
+  account.SetXboxLiveServiceProvider(X_XAMACCOUNTINFO::ProductionNet);
 }
 
 bool ProfileManager::UpdateAccount(const uint64_t xuid,
@@ -670,8 +755,8 @@ bool ProfileManager::DeleteProfile(const uint64_t xuid) {
 }
 
 bool ProfileManager::ModifyAccount(
-    const uint64_t xuid, X_XAMACCOUNTINFO* account,
-    std::function<bool(X_XAMACCOUNTINFO* account)> action) {
+    const uint64_t xuid, X_XAMACCOUNTINFO& account,
+    std::function<bool(X_XAMACCOUNTINFO& account)> action) {
   const uint8_t user_index = GetUserIndexAssignedToProfile(xuid);
 
   if (user_index < XUserMaxUserCount) {
@@ -688,7 +773,7 @@ bool ProfileManager::ModifyAccount(
     return false;
   }
 
-  if (!UpdateAccount(xuid, account)) {
+  if (!UpdateAccount(xuid, &account)) {
     return false;
   }
 
@@ -704,15 +789,18 @@ bool ProfileManager::ModifyAccount(
 }
 
 bool ProfileManager::ConvertToXboxLiveEnabledProfile(const uint64_t xuid) {
-  X_XAMACCOUNTINFO* account = &accounts_[xuid];
+  X_XAMACCOUNTINFO& account = accounts_[xuid];
 
-  auto run = [this](X_XAMACCOUNTINFO* account_info) {
-    account_info->reserved_flags |=
-        X_XAMACCOUNTINFO::AccountReservedFlags::kLiveEnabled;
+  // We want to apply settings to profiles that were created without default
+  // settings initially.
+  user_tracker_->SetupDefaultProfileSettings(xuid);
 
-    // Generate once
-    if (!account_info->xuid_online) {
-      account_info->xuid_online = GenerateXuidOnline();
+  auto run = [this](X_XAMACCOUNTINFO& account_info) {
+    SetDefaultXboxLiveEnabledAccountSettings(account_info);
+
+    // Set default settings and online XUID once
+    if (!account_info.xuid_online) {
+      account_info.xuid_online = GenerateXuidOnline();
     }
 
     return true;
@@ -722,11 +810,13 @@ bool ProfileManager::ConvertToXboxLiveEnabledProfile(const uint64_t xuid) {
 }
 
 bool ProfileManager::ConvertToOfflineProfile(const uint64_t xuid) {
-  X_XAMACCOUNTINFO* account = &accounts_[xuid];
+  X_XAMACCOUNTINFO& account = accounts_[xuid];
 
-  auto run = [](X_XAMACCOUNTINFO* account_info) {
-    account_info->reserved_flags &=
-        ~X_XAMACCOUNTINFO::AccountReservedFlags::kLiveEnabled;
+  auto run = [](X_XAMACCOUNTINFO& account_info) {
+    account_info.ToggleLiveFlag(false);
+    account_info.SetSubscriptionTier(
+        X_XAMACCOUNTINFO::AccountSubscriptionTier::kSubscriptionTierNone);
+    account_info.SetXboxLiveServiceProvider(X_XAMACCOUNTINFO::LiveDisabled);
 
     return true;
   };

@@ -45,11 +45,12 @@
 #include "xenia/ui/windowed_app_context.h"
 #include "xenia/vfs/devices/host_path_device.h"
 
+#if XE_PLATFORM_LINUX
+#include "xenia/ui/desktop_entry_gtk.h"
+#endif  // XE_PLATFORM_LINUX
+
 // Available audio systems:
 #include "xenia/apu/nop/nop_audio_system.h"
-#if XE_PLATFORM_LINUX
-#include "xenia/apu/alsa/alsa_audio_system.h"
-#endif  // XE_PLATFORM_LINUX
 #if !XE_PLATFORM_ANDROID
 #include "xenia/apu/sdl/sdl_audio_system.h"
 #endif  // !XE_PLATFORM_ANDROID
@@ -67,23 +68,30 @@
 #endif  // XE_PLATFORM_WIN32
 
 // Available input drivers:
+#if XE_PLATFORM_LINUX
+#include "xenia/hid/keyboard/keyboard_hid.h"
+#endif  // XE_PLATFORM_LINUX
 #include "xenia/hid/nop/nop_hid.h"
 #if !XE_PLATFORM_ANDROID
 #include "xenia/hid/sdl/sdl_hid.h"
 #endif  // !XE_PLATFORM_ANDROID
 #if XE_PLATFORM_WIN32
-#include "xenia/hid/winkey/winkey_hid.h"
+#include "xenia/hid/keyboard/keyboard_hid.h"
 #include "xenia/hid/xinput/xinput_hid.h"
+#endif  // XE_PLATFORM_WIN32
+
+#if XE_PLATFORM_WIN32
+#include "xenia/base/main_win.h"
 #endif  // XE_PLATFORM_WIN32
 
 #if XE_PLATFORM_WIN32
 #define APU_OPTIONS "[any, nop, sdl, xaudio2]"
 #define GPU_OPTIONS "[any, d3d12, vulkan, null]"
-#define HID_OPTIONS "[any, nop, sdl, winkey, xinput]"
+#define HID_OPTIONS "[any, nop, sdl, keyboard, xinput]"
 #elif XE_PLATFORM_LINUX
-#define APU_OPTIONS "[any, alsa, nop, sdl]"
+#define APU_OPTIONS "[any, nop, sdl]"
 #define GPU_OPTIONS "[any, vulkan, null]"
-#define HID_OPTIONS "[any, nop, sdl]"
+#define HID_OPTIONS "[any, nop, sdl, keyboard]"
 #else
 #define APU_OPTIONS "[any, nop, sdl]"
 #define GPU_OPTIONS "[any, vulkan, null]"
@@ -91,6 +99,9 @@
 #endif
 
 DEFINE_string(apu, "any", "Audio system. Use: " APU_OPTIONS, "APU");
+// The ALSA audio system was removed: configs still set to it go back to the
+// default. Other values are kept.
+UPDATE_from_string(apu, 2026, 11, 12, 12, "alsa");
 DEFINE_string(gpu, "any", "Graphics system. Use: " GPU_OPTIONS, "GPU");
 DEFINE_string(hid, "any", "Input system. Use: " HID_OPTIONS, "HID");
 
@@ -140,10 +151,12 @@ DEFINE_transient_bool(portable, true,
 DECLARE_bool(debug);
 
 DECLARE_bool(discord);
+DECLARE_string(readback_resolve);
 
 DECLARE_int32(discord_presence_user_index);
 
-DECLARE_bool(widescreen);
+DECLARE_int32(window_size_x);
+DECLARE_int32(window_size_y);
 
 DECLARE_bool(upnp);
 
@@ -206,9 +219,13 @@ class EmulatorApp final : public xe::ui::WindowedApp {
         return nullptr;
       } else {
         for (const auto& creator : creators_) {
-          if (!creator.is_available()) continue;
+          if (!creator.is_available()) {
+            continue;
+          }
           auto instance = creator.instantiate(std::forward<Args>(args)...);
-          if (!instance) continue;
+          if (!instance) {
+            continue;
+          }
           return instance;
         }
         return nullptr;
@@ -240,7 +257,7 @@ class EmulatorApp final : public xe::ui::WindowedApp {
       }
 
       // "Specified" path. Winkey is always added on windows.
-      if (name != "winkey") {
+      if (name != "keyboard") {
         auto it = std::find_if(
             creators_.cbegin(), creators_.cend(),
             [&name](const auto& f) { return name.compare(f.name) == 0; });
@@ -256,7 +273,7 @@ class EmulatorApp final : public xe::ui::WindowedApp {
       // Always add winkey for passthrough.
       auto it = std::find_if(
           creators_.cbegin(), creators_.cend(),
-          [&name](const auto& f) { return f.name.compare("winkey") == 0; });
+          [&name](const auto& f) { return f.name.compare("keyboard") == 0; });
       if (it != creators_.cend() && (*it).is_available()) {
         auto instance = (*it).instantiate(std::forward<Args>(args)...);
         if (instance) {
@@ -328,9 +345,6 @@ std::unique_ptr<apu::AudioSystem> EmulatorApp::CreateAudioSystem(
 #if XE_PLATFORM_WIN32
   factory.Add<apu::xaudio2::XAudio2AudioSystem>("xaudio2");
 #endif  // XE_PLATFORM_WIN32
-#if XE_PLATFORM_LINUX
-  factory.Add<apu::alsa::ALSAAudioSystem>("alsa");
-#endif  // XE_PLATFORM_LINUX
 #if !XE_PLATFORM_ANDROID
   factory.Add<apu::sdl::SDLAudioSystem>("sdl");
 #endif  // !XE_PLATFORM_ANDROID
@@ -464,9 +478,12 @@ std::vector<std::unique_ptr<hid::InputDriver>> EmulatorApp::CreateInputDrivers(
 #if !XE_PLATFORM_ANDROID
     factory.Add("sdl", xe::hid::sdl::Create);
 #endif  // !XE_PLATFORM_ANDROID
+#if XE_PLATFORM_LINUX
+    factory.Add("keyboard", xe::hid::keyboard::Create);
+#endif
 #if XE_PLATFORM_WIN32
     // WinKey input driver should always be the last input driver added!
-    factory.Add("winkey", xe::hid::winkey::Create);
+    factory.Add("keyboard", xe::hid::keyboard::Create);
 #endif  // XE_PLATFORM_WIN32
     for (auto& driver : factory.CreateAll(cvars::hid, window,
                                           EmulatorWindow::kZOrderHidInput)) {
@@ -505,6 +522,29 @@ bool EmulatorApp::OnInitialize() {
   XELOGI("Storage root: {}", storage_root);
 
   config::SetupConfig(storage_root);
+  // The legacy v15 binary used auto. Stock Canary interprets unknown modes as Fast.
+  if (cvars::readback_resolve == "auto") {
+    OVERRIDE_string(readback_resolve, "full");
+  }
+
+  // Honor a storage_root set in the config file, which is read only now.
+  if (!cvars::storage_root.empty()) {
+    const std::filesystem::path config_storage_root =
+        std::filesystem::absolute(cvars::storage_root);
+
+    if (config_storage_root != storage_root) {
+      storage_root = config_storage_root;
+      XELOGI("Storage root from config: {}", storage_root);
+    }
+  }
+
+#if XE_PLATFORM_LINUX
+  xe::ui::InstallDesktopEntry();
+#endif  // XE_PLATFORM_LINUX
+
+#if XE_PLATFORM_WIN32
+  xe::RequestWin32HighPerformance();
+#endif  // XE_PLATFORM_WIN32
 
 #if XE_ARCH_AMD64 == 1
   amd64::InitFeatureFlags();
@@ -540,6 +580,10 @@ bool EmulatorApp::OnInitialize() {
   cache_root = std::filesystem::absolute(cache_root);
   XELOGI("Host cache root: {}", cache_root);
 
+#if XE_PLATFORM_WIN32
+  xe::LogWin32StartupStatus();
+#endif  // XE_PLATFORM_WIN32
+
   if (cvars::discord) {
     discord::DiscordPresence::Initialize();
     discord::DiscordPresence::NotPlaying();
@@ -552,18 +596,14 @@ bool EmulatorApp::OnInitialize() {
            static_cast<uint32_t>(status));
   }
 
-  kernel::CreateConsoleMacAddress();
-
   // Create the emulator but don't initialize so we can setup the window.
   emulator_ =
       std::make_unique<Emulator>("", storage_root, content_root, cache_root);
 
-  // Determine window size based on user setting.
-  auto res = xe::gpu::GraphicsSystem::GetInternalDisplayResolution();
-
   // Main emulator display window.
-  emulator_window_ = EmulatorWindow::Create(emulator_.get(), app_context(),
-                                            res.first, res.second);
+  emulator_window_ =
+      EmulatorWindow::Create(emulator_.get(), app_context(),
+                             cvars::window_size_x, cvars::window_size_y);
   if (!emulator_window_) {
     XELOGE("Failed to create the main emulator window");
     return false;
@@ -590,15 +630,20 @@ void EmulatorApp::OnDestroy() {
   Profiler::Shutdown();
 
   // TODO(Adrian): Close all dialogs in use by emulator window.
-  emulator_window_->ShutdownUpdaterDialog();
+  if (emulator_window_) {
+    emulator_window_->ShutdownUpdaterDialog();
+  }
 
 #pragma region NetplayCleanup
-  emulator_->ShutdownUPnP();
-
-  // Delete sessions on shutdown.
-  emulator_->GetXboxLiveAPI()->DeleteAllSessionsByMac();
-
-  emulator_->GetXboxLiveAPI()->~XLiveAPI();
+  // quick_exit skips normal destruction. Stop transport workers while the
+  // API is still owned by the emulator, including on partial startup.
+  if (emulator_) {
+    emulator_->ShutdownUPnP();
+    if (auto* live = emulator_->GetXboxLiveAPI()) {
+      live->DeleteAllSessionsByMac();
+      live->StopGNS();
+    }
+  }
 
   // Causes crash if multiplexing connections haven't finished.
   // XLiveAPI should destroy the multiplexing handles before cleanup.
@@ -610,6 +655,9 @@ void EmulatorApp::OnDestroy() {
 
   // TODO(DrChat): Remove this code and do a proper exit.
   XELOGI("Cheap-skate exit!");
+
+  xe::FlushLog();
+
   std::quick_exit(EXIT_SUCCESS);
 }
 
@@ -622,7 +670,7 @@ void EmulatorApp::EmulatorThread() {
   // Setup and initialize all subsystems. If we can't do something
   // (unsupported system, memory issues, etc) this will fail early.
   X_STATUS result = emulator_->Setup(
-      emulator_window_->window(), emulator_window_->imgui_drawer(), true,
+      emulator_window_->window(), emulator_window_->imgui_drawer(), true, true,
       CreateAudioSystem, CreateGraphicsSystem, CreateInputDrivers);
   if (XFAILED(result)) {
     XELOGE("Failed to setup emulator: {:08X}", result);
@@ -691,7 +739,7 @@ void EmulatorApp::EmulatorThread() {
     }
 
     auto xstorage_device = std::make_unique<xe::vfs::HostPathDevice>(
-        "\\XSTORAGE", "xstorage", false);
+        "\\XSTORAGE", emulator_->storage_root() / "xstorage", false);
     if (!xstorage_device->Initialize()) {
       XELOGE("Unable to scan xstorage path");
     } else {
@@ -863,7 +911,7 @@ void EmulatorApp::EmulatorThread() {
   if (xam) {
     xam->LoadLoaderData();
 
-    if (xam->loader_data().launch_data_present) {
+    if (!xam->loader_data().host_path.empty()) {
       const std::filesystem::path host_path = xam->loader_data().host_path;
       app_context().CallInUIThread([this, host_path]() {
         return emulator_window_->RunTitle(host_path);
@@ -875,6 +923,19 @@ void EmulatorApp::EmulatorThread() {
   while (!emulator_thread_quit_requested_.load(std::memory_order_relaxed)) {
     xe::threading::Wait(emulator_thread_event_.get(), false);
     emulator_->WaitUntilExit();
+
+    switch (emulator_->ConsumeTitleExitRequest()) {
+      case Emulator::TitleExitRequest::kLaunchNext:
+        app_context().CallInUIThread(
+            [this]() { emulator_window_->LaunchNextTitle(); });
+        break;
+      case Emulator::TitleExitRequest::kDashboard:
+        app_context().CallInUIThread(
+            [this]() { emulator_window_->ExitToDashboard(); });
+        break;
+      case Emulator::TitleExitRequest::kNone:
+        break;
+    }
   }
 }
 

@@ -75,8 +75,6 @@ uint64_t GetMachineId(const uint64_t mac_address);
 
 uint64_t GetLocalMachineId(const MacAddress mac_address);
 
-void CreateConsoleMacAddress();
-
 MacAddress GetConsoleMacAddress();
 
 MacAddress GenerateMacAddress();
