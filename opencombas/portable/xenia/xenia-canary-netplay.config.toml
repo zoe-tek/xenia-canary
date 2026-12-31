@@ -5,6 +5,12 @@ defaults_date = 2026102012
 auto_check_updates = false
 
 [GPU]
+async_shader_compilation = true
+opencombas_prewarm = true
+opencombas_quick_trial_exit = true
+opencombas_log_performance = true
+opencombas_pacing = true
+vsync = true
 gpu = "d3d12"
 draw_resolution_scale_x = 1
 draw_resolution_scale_y = 1
@@ -13,6 +19,8 @@ readback_resolve_watch_fallback = 64
 readback_memexport = false
 
 [Live]
+xstorage_backend = false
+xstorage_user_data_backend = false
 # Start offline. The multiplayer launcher opts into Live for that run.
 network_mode = 0
 api_address = "https://war.opencombas.org/"
@@ -25,3 +33,17 @@ gns_ice_ipv6 = false
 gns_log_packets = false
 gns_log_verbose = false
 upnp = false
+
+[D3D12]
+d3d12_chromehounds_wait_for_shaders = true
+opencombas_scale_guard = true
+opencombas_parallel_pipelines = true
+opencombas_native_garage = true
+opencombas_garage_snapshots = true
+opencombas_effect_vrs = true
+
+[GPU.Debug]
+store_shaders = true
+
+[Display]
+fps_overlay = true
