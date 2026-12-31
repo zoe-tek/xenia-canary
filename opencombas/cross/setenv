@@ -1,0 +1,3 @@
+export BASE="$PWD" PATH="$PWD/env/bin:$PATH" WINEPREFIX="$PWD/wine" WINEDEBUG=-all FXC_PATH="$PWD/fx/fxc.exe" WINEDLLOVERRIDES='d3dcompiler_47=n;winemenubuilder.exe,mscoree,mshtml=d'
+export INCLUDE="$PWD/sdk/crt/include;$PWD/sdk/sdk/include/ucrt;$PWD/sdk/sdk/include/shared;$PWD/sdk/sdk/include/um;$PWD/sdk/sdk/include/winrt"
+export LIB="$PWD/sdk/crt/lib/x86_64;$PWD/sdk/sdk/lib/ucrt/x86_64;$PWD/sdk/sdk/lib/um/x86_64"
