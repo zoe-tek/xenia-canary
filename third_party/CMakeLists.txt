@@ -1,3 +1,7 @@
+if(XE_CLANG_CL_CROSS)
+  set(_xe_nested_args --fresh -G Ninja "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}" -DCMAKE_BUILD_TYPE=Release)
+endif()
+
 # third_party/CMakeLists.txt - All third-party library targets.
 
 # Suppress warnings for all third-party code.
@@ -203,7 +207,7 @@ if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/snappy/snappy-stubs-public.h")
     set(_snappy_avx_flag "-DSNAPPY_REQUIRE_AVX=OFF")
   endif()
   execute_process(
-    COMMAND ${CMAKE_COMMAND}
+    COMMAND ${CMAKE_COMMAND} ${_xe_nested_args}
       -DSNAPPY_BUILD_TESTS=OFF
       -DSNAPPY_BUILD_BENCHMARKS=OFF
       ${_snappy_avx_flag}
@@ -285,7 +289,7 @@ foreach(_hdr zlib-ng.h zconf-ng.h zlib_name_mangling-ng.h gzread.c)
 endforeach()
 if(_zlibng_needs_configure)
   execute_process(
-    COMMAND ${CMAKE_COMMAND}
+    COMMAND ${CMAKE_COMMAND} ${_xe_nested_args}
       -DZLIB_ENABLE_TESTS=OFF
       -DWITH_GTEST=OFF
       ${CMAKE_CURRENT_SOURCE_DIR}/zlib-ng
@@ -332,7 +336,11 @@ else()
     X86_AVX512VNNI
     WITH_GZFILEOP
   )
-  if(NOT MSVC)
+  if(NOT MSVC OR XE_CLANG_CL_CROSS)
+    set(_arch_prefix "")
+    if(MSVC)
+      set(_arch_prefix "/clang:")
+    endif()
     # GCC/Clang have native __builtin_ctz/__builtin_ctzll (MSVC gets these
     # from fallback_builtins.h). Defining these enables optimized compare256
     # and longest_match codepaths.
@@ -343,16 +351,16 @@ else()
       zlib-ng/arch/x86/chunkset_avx2.c
       zlib-ng/arch/x86/compare256_avx2.c
       zlib-ng/arch/x86/slide_hash_avx2.c
-      PROPERTIES COMPILE_OPTIONS "-mavx2;-mbmi2"
+      PROPERTIES COMPILE_OPTIONS "${_arch_prefix}-mavx2;${_arch_prefix}-mbmi2"
     )
     set_source_files_properties(
       zlib-ng/arch/x86/adler32_avx512.c
       zlib-ng/arch/x86/chunkset_avx512.c
-      PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512dq;-mavx512vl;-mavx512bw;-mbmi2"
+      PROPERTIES COMPILE_OPTIONS "${_arch_prefix}-mavx512f;${_arch_prefix}-mavx512dq;${_arch_prefix}-mavx512vl;${_arch_prefix}-mavx512bw;${_arch_prefix}-mbmi2"
     )
     set_source_files_properties(
       zlib-ng/arch/x86/adler32_avx512_vnni.c
-      PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512dq;-mavx512vl;-mavx512bw;-mavx512vnni;-mbmi2"
+      PROPERTIES COMPILE_OPTIONS "${_arch_prefix}-mavx512f;${_arch_prefix}-mavx512dq;${_arch_prefix}-mavx512vl;${_arch_prefix}-mavx512bw;${_arch_prefix}-mavx512vnni;${_arch_prefix}-mbmi2"
     )
   endif()
 endif()
@@ -851,13 +859,18 @@ if(XE_TARGET_X86_64 AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     list(APPEND GNS_PROTO_HDRS ${GNS_PROTO_GEN_DIR}/${_p}.pb.h)
     list(APPEND GNS_PROTO_INPUTS ${GNS_PROTO_DIR}/${_p}.proto)
   endforeach()
+  if(XE_HOST_PROTOC)
+    set(_gns_protoc "${XE_HOST_PROTOC}")
+  else()
+    set(_gns_protoc protoc)
+  endif()
   add_custom_command(
     OUTPUT ${GNS_PROTO_SRCS} ${GNS_PROTO_HDRS}
-    COMMAND $<TARGET_FILE:protoc>
+    COMMAND "${_gns_protoc}"
             --proto_path=${GNS_PROTO_DIR}
             --cpp_out=${GNS_PROTO_GEN_DIR}
             ${GNS_PROTO_INPUTS}
-    DEPENDS protoc ${GNS_PROTO_INPUTS}
+    DEPENDS "${_gns_protoc}" ${GNS_PROTO_INPUTS}
     COMMENT "Generating GNS protobuf sources"
     VERBATIM
   )
@@ -970,4 +983,10 @@ if(XE_TARGET_X86_64 AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     target_link_libraries(GameNetworkingSockets PUBLIC
       Threads::Threads ${CMAKE_DL_LIBS})
   endif()
+endif()
+# Keep developer home directories out of __FILE__ diagnostics.
+if(CMAKE_CROSSCOMPILING AND MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  foreach(_target libavcodec libavutil libavformat GameNetworkingSockets libprotobuf)
+    target_compile_options(${_target} PRIVATE "/clang:-ffile-prefix-map=${PROJECT_SOURCE_DIR}/=./")
+  endforeach()
 endif()

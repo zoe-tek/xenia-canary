@@ -106,6 +106,11 @@ def main():
             input_path,
         ])
 
+    if sys.platform != "win32":
+        # Convert file arguments only. FXC options also start with a slash.
+        for index, arg in enumerate(compiler_args):
+            if arg in (src_dir, input_path, output_path) and os.path.isabs(arg):
+                compiler_args[index] = "Z:" + arg.replace("/", "\\")
     result = subprocess.run(compiler_args, stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE)
     if result.returncode != 0:
