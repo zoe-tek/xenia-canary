@@ -323,7 +323,7 @@ dword_result_t XamGetToken_entry(dword_t user_index, lpstring_t url_ptr,
     extended_error = X_ERROR_SUCCESS;
     length = 0;
 
-    const std::string url(url_ptr, url_size);
+    const std::string url(static_cast<char*>(url_ptr), url_size.value());
 
     XELOGI("XamGetToken: URL - {}", url);
 

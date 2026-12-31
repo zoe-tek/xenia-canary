@@ -834,6 +834,7 @@ std::vector<HTTPResponseObjectJSON> XLiveAPI::GetMulti(
 }
 
 void XLiveAPI::StartWhoamiAsync() {
+  if (cvars::network_mode == NETWORK_MODE::OFFLINE) return;
   whoami_result_ = std::async(std::launch::async, &XLiveAPI::Getwhoami, this);
 }
 
@@ -1557,6 +1558,7 @@ void XLiveAPI::DeleteSession(uint64_t sessionId) {
 }
 
 void XLiveAPI::DeleteAllSessionsByMac() {
+  if (cvars::network_mode == NETWORK_MODE::OFFLINE && !IsConnectedToServer()) return;
   const std::string endpoint = BuildEndpoint(
       fmt::format("DeleteSessions/{}", GetConsoleMacAddress().to_string()));
 
