@@ -1969,9 +1969,12 @@ X_HRESULT XLiveBaseApp::XStorageBuildServerPath(uint32_t buffer_ptr) {
       return X_E_INVALIDARG;
     }
   } else {
-    xuid = kernel_state_->xam_state()
-               ->GetUserProfile(args->user_index.get())
-               ->GetOnlineXUID();
+    const auto profile =
+        kernel_state_->xam_state()->GetUserProfile(args->user_index.get());
+    if (!profile) {
+      return X_E_NO_SUCH_USER;
+    }
+    xuid = profile->GetOnlineXUID();
   }
 
   if (!args->server_path_length_ptr) {

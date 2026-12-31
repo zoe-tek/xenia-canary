@@ -803,15 +803,25 @@ X_RESULT XSession::ModifySkill(XGI_SESSION_MODIFYSKILL* data) {
 }
 
 X_RESULT XSession::WriteStats(XGI_STATS_WRITE* data) {
+  // OpenCombas c7d5ffb: Chromehounds can return to the title screen if
+  // an unsupported stats write fails. Drop the write before submission.
+  const auto skipped_write = [this](X_RESULT error) -> X_RESULT {
+    if (kernel_state()->title_id() != 0x534507D4u) {
+      return error;
+    }
+    XELOGW("Chromehounds: skipped stats write ({:08X})", error);
+    return X_ERROR_SUCCESS;
+  };
+
   if (!HasSessionFlag(static_cast<SessionFlags>((uint32_t)local_details_.Flags),
                       STATS)) {
     XELOGW("Session does not support stats.");
-    return X_ERROR_FUNCTION_FAILED;
+    return skipped_write(X_ERROR_FUNCTION_FAILED);
   }
 
   if (local_details_.eState != XSESSION_STATE::INGAME) {
     XELOGW("Writing stats outside of gameplay.");
-    return X_ERROR_FUNCTION_FAILED;
+    return skipped_write(X_ERROR_FUNCTION_FAILED);
   }
 
   if (!data->num_views) {
@@ -868,7 +878,7 @@ X_RESULT XSession::WriteStats(XGI_STATS_WRITE* data) {
       // non-arbitrated session, then XSessionWriteStats will fail.
       if (stats_view.view.arbitrated && !is_arbitrated_session) {
         XELOGI("{} requires session arbitration", __func__);
-        return X_ONLINE_E_SESSION_REQUIRES_ARBITRATION;
+        return skipped_write(X_ONLINE_E_SESSION_REQUIRES_ARBITRATION);
       }
     }
 
@@ -877,7 +887,7 @@ X_RESULT XSession::WriteStats(XGI_STATS_WRITE* data) {
     if (IsTrueSkillViewID(view_id) && !is_arbitrated_session &&
         !spa_stats_view.has_value()) {
       XELOGI("{} requires session arbitration", __func__);
-      return X_ONLINE_E_SESSION_REQUIRES_ARBITRATION;
+      return skipped_write(X_ONLINE_E_SESSION_REQUIRES_ARBITRATION);
     }
 
     const xam::XUSER_PROPERTY* properties_ptr =

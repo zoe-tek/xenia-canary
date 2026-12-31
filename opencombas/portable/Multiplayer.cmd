@@ -18,4 +18,4 @@ if not errorlevel 1 (
  findstr /i /x "main" Cache.txt >nul || exit /b 2
 )
 cd xenia
-"xenia_canary_netplay.exe" --network_mode=2 --auto_check_updates=false %graphics% %*
+"xenia_canary_netplay.exe" --network_mode=2 --time_scalar=1.0 --framerate_limit=60 --auto_check_updates=false %graphics% %*

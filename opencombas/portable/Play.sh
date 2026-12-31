@@ -29,6 +29,7 @@ case "${cache,,}" in
   trial) graphics+=(--cache_root=cache_trial) ;;
   *) echo "Set Cache.txt to main or trial."; exit 2 ;;
 esac
+if [[ $mode == 2 ]]; then graphics+=(--time_scalar=1.0 --framerate_limit=60); fi
 args=("${graphics[@]}" "--network_mode=$mode" "--auto_check_updates=false" "Z:${game//\//\\}")
 if [[ ${1:-} == --check ]]; then printf '%s\n' "$proton" "$exe" "${args[@]}"; exit 0; fi
 exec 9>"$root/.playing"

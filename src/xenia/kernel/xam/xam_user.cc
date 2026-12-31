@@ -1288,19 +1288,19 @@ dword_result_t XamReadTileToTextureEx_entry(
     } else if (user_index == XUserIndexNone) {
       // Remote user
 
-      xe::be<uint32_t> title_id_ = 0;
-      xe::be<uint32_t> big_tile_id = 0;
-      xe::be<uint32_t> small_tile_id = 0;
+      // Chromehounds supplies a tile ID even when the key is absent or
+      // unusable. Keep key validation and use that ID for both sizes.
+      const bool fallback =
+          !key_ptr || kernel_state()->title_id() == 0x534507D4u;
+      const uint32_t fallback_tile =
+          fallback ? static_cast<uint32_t>(tile_id) : 0;
+      xe::be<uint32_t> title_id_ = fallback ? title_id.value() : 0;
+      xe::be<uint32_t> big_tile_id = fallback_tile;
+      xe::be<uint32_t> small_tile_id = fallback_tile;
 
       if (key_ptr) {
-        // XamReadTileToTextureEx
         XamParseGamerTileKey_entry(key_ptr, &title_id_.value,
                                    &big_tile_id.value, &small_tile_id.value);
-      } else {
-        // XamReadTileToTexture
-        // 534507D4 - Doesn't redirect to Ex version even with supported XAM.
-        title_id_ = title_id.value();
-        big_tile_id = static_cast<uint32_t>(tile_id);
       }
 
       const uint32_t gamerpic_id = fsmall ? small_tile_id : big_tile_id;
