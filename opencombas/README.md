@@ -1,6 +1,14 @@
-# Graphics6 developer guide
+# Graphics7 developer guide
 
 This review branch starts at [OpenCombas 0aefcb398](https://github.com/OpenCombas/xenia-canary/commit/0aefcb398440d64c272ce2c457e8b8a84cb95973). Review the engine and Netplay import first, then the cross-build, XAM, graphics and packaging commits. The upstream workflows and resource tree are unchanged.
+
+## Graphics7 tests
+
+- Run `python3 opencombas/perf_report.py /path/to/xenia.log` to summarize API transfers and return phases locally. For a completed match it measures the last leave before reporting-session deletion, the first campaign map request and the next join call. A trial uses the first shortened wait as its starting point. Neither interval measures when the screen becomes interactive.
+- Compare `CH http` transfers with and without connection reuse. The four idle handles belong to one client. Transfers remain synchronous. The trace reports DNS, incremental TCP and TLS times, and cumulative first-byte and total times in milliseconds. The new trace omits URLs and player IDs. Keep raw emulator logs private.
+- Each `CH timing` window reports aggregate process CPU core milliseconds per swap, command-list replay and submission time, fence waits and samples of D3D12 queue work. The counters overlap. GPU samples sum command-list durations on every sixth frame and exclude gaps between submissions. A zero sample count means no data. This measures neither device utilization nor display latency.
+- Check `effective_scale` on the globe, in the garage and on deployment. When eligible Ultra effects are active, three completed samples above the budget can relax the 16x override. Ten samples below 85% of budget restore it. The override also resets after 480 frames without an eligible effect, on loss of timing samples or on entry to a native menu. To test both transitions on a fast GPU, temporarily set `opencombas_effect_budget_us = 8000` and restart. Restore 15000 for normal testing.
+- Run `python3 opencombas/test_perf_report.py` and `clang++ -std=c++20 -Isrc opencombas/test_pressure.cc -o /tmp/oc-pressure && /tmp/oc-pressure` from the repository root.
 
 ## Portable patch
 
@@ -14,7 +22,7 @@ The [Canary prototype patch](https://github.com/xenia-canary/game-patches/blob/m
 | `8244CA70` | Compare | Load argument for a call |
 | `82441E30` | Register move | Function call followed by a result check |
 
-The Graphics6 return-delay hook checks a separate guest return address (`823A2268`). Shader prewarming and lobby resolution changes run in the emulator. The patch would change game behavior even though none of its addresses coincide with that hook.
+The Graphics7 return-delay hook checks a separate guest return address (`823A2268`). Shader prewarming and lobby resolution changes run in the emulator. The patch would change game behavior even though none of its addresses coincide with that hook.
 
 To verify the standalone package with Python 3.11 or later and the networking submodule initialized, run `python3 opencombas/test_package.py`. It uses a temporary placeholder executable.
 
@@ -42,7 +50,8 @@ The [OpenCombas GNS fork](https://github.com/OpenCombas/GameNetworkingSockets/co
 Use a fresh parent directory. The cross-build helper expects the checkout to be named `src`.
 
 ```sh
-git clone --branch v15-review --single-branch https://github.com/zoe-tek/xenia-canary.git src
+# Use a local checkout or remote containing the Graphics7 commits.
+git clone --branch v15-graphics7-review --single-branch "$GRAPHICS7_REPO" src
 git -C src submodule update --init --jobs 4
 ```
 
@@ -65,7 +74,7 @@ Run from the parent directory. The helper creates a Wine prefix, generates missi
 
 ```sh
 JOBS=6 bash src/opencombas/cross/Rebuild.sh
-python3 src/opencombas/package.py out/bin/Windows/xenia_canary_netplay.exe OpenCombas-v15-Graphics6
+python3 src/opencombas/package.py out/bin/Windows/xenia_canary_netplay.exe OpenCombas-v15-Graphics7
 ```
 
 The packager uses explicit inputs, defaults to offline mode and refuses to replace an existing output. Keep the original clean archive separate from the installation you play with. Supply the game and any title updates independently. On Linux set `CHROMEHOUNDS_XEX` to your own executable outside the repository.

@@ -1,4 +1,4 @@
-"""Stage a fresh Graphics6 client from explicit inputs, never a used install."""
+"""Stage a fresh Graphics7 client from explicit inputs, never a used install."""
 from pathlib import Path
 import shutil
 import sys

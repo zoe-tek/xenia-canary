@@ -1,5 +1,24 @@
-OpenCombas v15 Graphics Test 6
+OpenCombas v15 Graphics Test 7
 Windows x64  |  Linux via Proton Experimental
+
+GRAPHICS7
+On Ultra, the campaign map uses native resolution. Combat returns to 3X.
+Set opencombas_native_globe to false under [D3D12] for a comparison.
+Full readback and the existing garage shader waits remain enabled.
+
+At startup, "CH field warm-up" reports up to two extra field pipelines
+derived from your own shader cache. Zero additions can mean that the
+variants are already cached or that the source shaders are missing.
+
+On Ultra, three GPU samples at or above 15 ms during rocket effects
+can temporarily relax forced 16x anisotropic filtering to 4x. Textures
+requesting more keep the game's setting. Resolution stays at 3X.
+Set opencombas_effect_budget_us to 0 in [D3D12] to keep 16x forced.
+Disabling opencombas_gpu_timing also disables adaptive filtering.
+
+The client reuses idle API connections for war.opencombas.org. Disable
+opencombas_http_reuse under [Live] to open a new connection each time.
+"CH http" logs timings for requests. Peer RTT is a separate measurement.
 
 MULTIPLAYER TEST
 Ultra keeps large garage surfaces at native resolution while the match

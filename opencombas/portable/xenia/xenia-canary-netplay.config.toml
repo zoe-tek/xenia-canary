@@ -24,6 +24,7 @@ readback_resolve_watch_fallback = 64
 readback_memexport = false
 
 [Live]
+opencombas_http_reuse = true
 xstorage_backend = false
 xstorage_user_data_backend = false
 # Start offline. The multiplayer launcher opts into Live for that run.
@@ -40,6 +41,9 @@ gns_log_verbose = false
 upnp = false
 
 [D3D12]
+opencombas_native_globe = true
+opencombas_gpu_timing = true
+opencombas_effect_budget_us = 15000
 opencombas_native_lobby = true
 opencombas_combat_prewarm = true
 d3d12_chromehounds_wait_for_shaders = true
