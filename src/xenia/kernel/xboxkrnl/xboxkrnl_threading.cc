@@ -7,6 +7,8 @@
  ******************************************************************************
  */
 
+#include "xenia/opencombas_trial.h"
+#include "xenia/base/cvar.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
 #include "xenia/base/atomic.h"
 #include "xenia/base/clock.h"
@@ -17,6 +19,10 @@
 #include "xenia/kernel/xsemaphore.h"
 #include "xenia/kernel/xtimer.h"
 #include "xenia/xbox.h"
+
+DEFINE_bool(opencombas_quick_trial_exit, true,
+            "Shorten two fixed Chromehounds sleeps after holding Back to end a garage trial.",
+            "GPU");
 
 namespace xe {
 namespace kernel {
@@ -457,7 +463,23 @@ uint32_t KeDelayExecutionThread(uint32_t processor_mode, uint32_t alertable,
       return stat;
     }
   }
-  X_STATUS result = thread->Delay(processor_mode, alertable, *interval_ptr);
+  // Preserve APC handling above and below. Do not adjust general timers,
+  // absolute deadlines, object waits or the guest time scale.
+  uint64_t delay = *interval_ptr;
+  if (ctx && uint32_t(ctx->lr) == 0x823A2268u && int64_t(delay) <= -1900000 &&
+      kernel_state()->title_id() == 0x534507D4u) {
+    XELOGI("CH long delay ticks={} main={} scene={} back_age_ms={}",
+           int64_t(delay), thread->main_thread(), int(oc::trial_exit.scene.load()),
+           oc::TrialExit::Millis() - oc::trial_exit.armed.load());
+  }
+  if (delay == uint64_t(-2000000LL) && ctx && uint32_t(ctx->lr) == 0x823A2268u &&
+      thread->main_thread() && cvars::opencombas_quick_trial_exit &&
+      kernel_state()->title_id() == 0x534507D4u && oc::trial_exit.Consume()) {
+    delay = uint64_t(-160000LL);
+    XELOGI("CH trial return delay {} of 2: 200ms -> 16ms",
+           oc::trial_exit.used.load());
+  }
+  X_STATUS result = thread->Delay(processor_mode, alertable, delay);
 
   if (result == X_STATUS_USER_APC) {
     xeProcessUserApcs(ctx);

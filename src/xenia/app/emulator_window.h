@@ -227,6 +227,9 @@ class EmulatorWindow {
 
    private:
     EmulatorWindow& emulator_window_;
+    bool preset_loaded_ = false;
+    std::string launch_preset_;
+    std::string preset_message_;
   };
 
   class XMPConfigDialog final : public ui::ImGuiDialog {

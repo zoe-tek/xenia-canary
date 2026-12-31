@@ -29,7 +29,8 @@ void DeferredCommandList::Reset() { command_stream_.clear(); }
 
 void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
                                   ID3D12GraphicsCommandList1* command_list_1,
-                                  ID3D12GraphicsCommandList2* command_list_2) {
+                                  ID3D12GraphicsCommandList2* command_list_2,
+                                  ID3D12GraphicsCommandList5* command_list_5) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -136,6 +137,15 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
             args.query_heap, args.query_type, args.start_index,
             args.query_count, args.destination_buffer, args.destination_offset);
       } break;
+      case Command::kCoarseShading:
+      case Command::kFullShading:
+        if (command_list_5) {
+          command_list_5->RSSetShadingRate(
+              header.command == Command::kCoarseShading
+                  ? D3D12_SHADING_RATE_2X2 : D3D12_SHADING_RATE_1X1,
+              nullptr);
+        }
+        break;
       case Command::kD3DSetPredication: {
         auto& args =
             *reinterpret_cast<const D3DSetPredicationArguments*>(stream);

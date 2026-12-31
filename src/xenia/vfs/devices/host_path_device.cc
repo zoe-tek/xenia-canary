@@ -7,6 +7,8 @@
  ******************************************************************************
  */
 
+#include "xenia/opencombas_trial.h"
+#include "xenia/opencombas_stats.h"
 #include "xenia/vfs/devices/host_path_device.h"
 
 #include "xenia/base/filesystem.h"
@@ -58,6 +60,14 @@ Entry* HostPathDevice::ResolvePath(const std::string_view path) {
   // be in the form:
   // some\PATH.foo
   XELOGFS("HostPathDevice::ResolvePath({})", path);
+  // Ignore the common m00_000 assets loaded alongside every map.
+  if (oc::active.load(std::memory_order_relaxed) &&
+      path.starts_with("\\mapdata\\map\\m") && path != "\\mapdata\\map\\m00_000") {
+    oc::trial_exit.Map(path);
+    oc::garage_map = path == "\\mapdata\\map\\m99_016" ||
+                     path == "\\mapdata\\map\\m99_026";
+  }
+
   return root_entry_->ResolvePath(path);
 }
 

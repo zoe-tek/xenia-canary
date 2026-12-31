@@ -118,6 +118,19 @@ class PipelineCache {
   }
   ID3D12PipelineState* AwaitD3D12PipelineByHandle(void* handle);
 
+  // The handle is owned by the command processor for the entire draw.
+  void WaitForDrawPipeline(void* handle) const {
+    reinterpret_cast<const Pipeline*>(handle)->creation_pending.wait(
+        true, std::memory_order_acquire);
+  }
+
+  // Only fully translated shader bindings can be consumed by draw recording
+  // while a worker is still inside CreateGraphicsPipelineState.
+  bool CanWaitAtReplay(void* handle) const {
+    return reinterpret_cast<const Pipeline*>(handle)->wait_at_replay;
+  }
+  ID3D12PipelineState* ResolveForReplay(void* handle, uint64_t frame) const;
+
   // False once creation has finished, even if it failed.
   bool IsPipelineCreationPendingByHandle(void* handle) const {
     return reinterpret_cast<const Pipeline*>(handle)->creation_pending.load(
@@ -411,6 +424,7 @@ class PipelineCache {
     std::atomic<ID3D12PipelineState*> state{nullptr};
     // Queued or being created. Cleared even if creation fails.
     std::atomic<bool> creation_pending{false};
+    bool wait_at_replay = false;  // Immutable after queueing.
     PipelineRuntimeDescription description;
     // For background creation: stores the untranslated shaders.
     // Background thread translates both VS and PS together, then creates the

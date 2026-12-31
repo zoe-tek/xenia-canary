@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include "xenia/opencombas_stats.h"
 #include "xenia/gpu/graphics_system.h"
 
 #include <charconv>
@@ -31,6 +32,12 @@
 #include "xenia/ui/window.h"
 #include "xenia/ui/windowed_app_context.h"
 
+DEFINE_bool(opencombas_log_performance, false,
+            "Log Chromehounds guest swap timing and measured peer RTT every two seconds.",
+            "GPU");
+DEFINE_bool(opencombas_pacing, false,
+            "Use deadline-based Chromehounds VSync pacing on Windows and Proton.",
+            "GPU");
 DEFINE_uint32(custom_internal_display_resolution_x, 0,
               "Custom width. See internal_display_resolution. Range 1-1920.",
               "Video");
@@ -207,6 +214,29 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
               if (is_vsync_enabled) {
                 const uint64_t current_time = Clock::QueryGuestTickCount();
                 const uint64_t tick_freq = Clock::guest_tick_frequency();
+                if (cvars::opencombas_pacing && oc::active.load() &&
+                    Clock::guest_time_scalar() == 1.0) {
+                  // Preserve the guest refresh rate. Correct scheduler drift,
+                  // but never send a burst of interrupts after a pause.
+                  const auto period = std::chrono::nanoseconds(
+                      int64_t(vsync_duration_d * 1000000.0 + 0.5));
+                  const auto now = std::chrono::steady_clock::now();
+                  if (vblank_deadline_reset_.exchange(false) ||
+                      next_vblank_deadline == steady_time_point() ||
+                      now > next_vblank_deadline + period / 2 ||
+                      next_vblank_deadline > now + period) {
+                    next_vblank_deadline = now;
+                  }
+                  if (now >= next_vblank_deadline) {
+                    MarkVblank();
+                    next_vblank_deadline += period;
+                  }
+                  last_frame_time = current_time;
+                  const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      next_vblank_deadline - std::chrono::steady_clock::now()).count();
+                  if (left > 0) threading::NanoSleep(uint64_t(left));
+                  continue;
+                }
                 const uint64_t time_delta = current_time - last_frame_time;
                 const double elapsed_d =
                     static_cast<double>(time_delta) /
@@ -531,6 +561,43 @@ void GraphicsSystem::OnGuestSwap() {
 
   const uint64_t previous_swap_ticks = frame_rate_previous_swap_ticks_;
   frame_rate_previous_swap_ticks_ = now;
+
+  // Sample the same guest swaps as the FPS overlay, independently of UI
+  // visibility. Include long frames so compile stalls remain visible.
+  if (oc::active.load() && cvars::opencombas_log_performance) {
+    struct Sample {
+      uint64_t start = 0, peak = 0;
+      uint32_t swaps = 0, slow = 0;
+    };
+    static thread_local Sample sample;
+    if (!previous_swap_ticks || !sample.start || now < sample.start) {
+      sample = {now};
+    } else {
+      const uint64_t interval = now - previous_swap_ticks;
+      sample.peak = std::max(sample.peak, interval);
+      ++sample.swaps;
+      if (interval > frame_rate_tick_frequency_ / 20) ++sample.slow;
+      if (interval > frame_rate_tick_frequency_ / 12) {
+        XELOGI("CH slow frame ms={:.2f} garage_native={} waits_total={}",
+               1000.0 * interval / frame_rate_tick_frequency_,
+               oc::garage_native.load(), oc::waits.load());
+      }
+      const uint64_t elapsed = now - sample.start;
+      if (elapsed >= 2 * frame_rate_tick_frequency_) {
+        const double ms_per_tick = 1000.0 / double(frame_rate_tick_frequency_);
+        const double mean = double(elapsed) * ms_per_tick / sample.swaps;
+        const int ping = oc::rtt.load();
+        XELOGI("CH perf scale={}x fps={:.2f} avg_ms={:.2f} max_ms={:.2f} "
+               "over50ms={} rtt_ms={} shaders={} waits_total={} wait_ms_total={:.2f} "
+               "garage_native={} effect_draws={} vrs_draws={}",
+               oc::scale.load(), 1000.0 / mean, mean, sample.peak * ms_per_tick,
+               sample.slow, ping < 0 ? std::string("NA") : std::to_string(ping),
+               oc::shaders.load(), oc::waits.load(), oc::wait_us.load() / 1000.0,
+               oc::garage_native.load(), oc::effect_draws.exchange(0), oc::coarse_draws.exchange(0));
+        sample = {now};
+      }
+    }
+  }
 
   // First swap, or first after a stall: restart the period.
   if (!previous_swap_ticks ||

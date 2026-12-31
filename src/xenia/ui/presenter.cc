@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include "xenia/opencombas_stats.h"
 #include "xenia/ui/presenter.h"
 
 #include "xenia/base/assert.h"
@@ -1087,6 +1088,7 @@ Presenter::LayOutFrameRateOverlay(uint32_t surface_width,
   frame_rate_overlay_rectangles_.clear();
   shadow_count_out = 0;
 
+  oc::hud = cvars::fps_overlay && oc::active.load();
   if (!cvars::fps_overlay || !frame_rate_source_) {
     return frame_rate_overlay_rectangles_;
   }
@@ -1098,6 +1100,21 @@ Presenter::LayOutFrameRateOverlay(uint32_t surface_width,
   };
 
   static constexpr FrameRateOverlayGlyph kFrameRateOverlayGlyphs[] = {
+      {'A', {14, 17, 17, 31, 17, 17, 17}},
+      {'B', {30, 17, 17, 30, 17, 17, 30}},
+      {'E', {31, 16, 16, 30, 16, 16, 31}},
+      {'H', {17, 17, 17, 31, 17, 17, 17}},
+      {'I', {14, 4, 4, 4, 4, 4, 14}},
+      {'L', {16, 16, 16, 16, 16, 16, 31}},
+      {'M', {17, 27, 21, 21, 17, 17, 17}},
+      {'N', {17, 25, 25, 21, 19, 19, 17}},
+      {'O', {14, 17, 17, 17, 17, 17, 14}},
+      {'R', {30, 17, 17, 30, 20, 18, 17}},
+      {'T', {31, 4, 4, 4, 4, 4, 4}},
+      {'U', {17, 17, 17, 17, 17, 17, 14}},
+      {'W', {17, 17, 17, 21, 21, 21, 10}},
+      {'X', {17, 17, 10, 4, 10, 17, 17}},
+      {'-', {0, 0, 0, 14, 0, 0, 0}},
       {'0', {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}},
       {'1', {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E}},
       {'2', {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F}},
@@ -1114,10 +1131,21 @@ Presenter::LayOutFrameRateOverlay(uint32_t surface_width,
       {'S', {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E}},
   };
 
-  char text[32];
-  const char* const text_end =
-      fmt::format_to_n(text, sizeof(text), "{:.2f} FPS", frame_rate_source_())
-          .out;
+  char text[160];
+  const float fps = frame_rate_source_();
+  const char* text_end;
+  const bool detailed = oc::active.load();
+  if (detailed) {
+    const int mode = oc::readback.load(), ping = oc::rtt.load();
+    text_end = fmt::format_to_n(text, sizeof(text),
+        "{:.1f} FPS  {:.1f} MS  {}X  {}\n{} SH  {} WAIT  {} MS  RTT {}",
+        fps, fps > 0 ? 1000.0f / fps : 0.0f, oc::garage_native.load() ? 1u : oc::scale.load(),
+        mode == 2 ? "FULL" : mode == 1 ? "FAST" : "NONE",
+        oc::shaders.load(), oc::waits.load(), oc::wait_us.load() / 1000,
+        ping < 0 ? std::string("--") : fmt::format("{} MS", ping)).out;
+  } else {
+    text_end = fmt::format_to_n(text, sizeof(text), "{:.2f} FPS", fps).out;
+  }
 
   // A font pixel is 3 surface pixels at 1080p.
   const uint32_t scale = std::max(uint32_t(1), (surface_height + 180) / 360);
@@ -1125,8 +1153,27 @@ Presenter::LayOutFrameRateOverlay(uint32_t surface_width,
 
   // The shadow is the text a font pixel down and to the right.
   for (const uint32_t offset : {scale, uint32_t(0)}) {
+    // One dark backing rectangle replaces hundreds of individual shadow
+    // runs and keeps both rows readable against bright scenes.
+    if (detailed && offset) {
+      const char* split = std::find(static_cast<const char*>(text), text_end, '\n');
+      const auto chars = std::max(split - text, text_end - split - 1);
+      frame_rate_overlay_rectangles_.push_back(
+          {0, 0, std::min(surface_width, (uint32_t(chars) * 6 + 8) * scale),
+           std::min(surface_height, 25 * scale)});
+      shadow_count_out = 1;
+      continue;
+    }
     uint32_t glyph_x = margin + offset;
-    for (const char* c = text; c != text_end; ++c, glyph_x += 6 * scale) {
+    uint32_t glyph_y = margin + offset;
+    for (const char* c = text; c != text_end; ++c) {
+      if (*c == '\n') {
+        glyph_x = margin + offset;
+        glyph_y += 10 * scale;
+        continue;
+      }
+      const uint32_t left = glyph_x;
+      glyph_x += 6 * scale;
       const auto glyph = std::ranges::find(kFrameRateOverlayGlyphs, *c,
                                            &FrameRateOverlayGlyph::character);
 
@@ -1135,7 +1182,7 @@ Presenter::LayOutFrameRateOverlay(uint32_t surface_width,
       }
 
       for (uint32_t row = 0; row < 7; ++row) {
-        const uint32_t y = margin + offset + row * scale;
+        const uint32_t y = glyph_y + row * scale;
         const uint32_t bits = glyph->rows[row];
 
         // A rectangle per run of lit columns.
@@ -1151,7 +1198,7 @@ Presenter::LayOutFrameRateOverlay(uint32_t surface_width,
             ++run_end;
           }
 
-          const uint32_t x = glyph_x + column * scale;
+          const uint32_t x = left + column * scale;
           if (x < surface_width && y < surface_height) {
             frame_rate_overlay_rectangles_.push_back(
                 {x, y, std::min((run_end - column) * scale, surface_width - x),

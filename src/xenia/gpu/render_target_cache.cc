@@ -678,6 +678,7 @@ int32_t RenderTargetCache::GetWindowOffsetTiles(
 bool RenderTargetCache::IsScaleNativeForPitch(
     uint32_t pitch_tiles_at_32bpp, xenos::MsaaSamples msaa_samples) const {
   uint32_t threshold = cvars::draw_resolution_scale_threshold;
+  if (garage_native_) threshold = std::max(threshold, 1920u);
   if (!threshold || !IsDrawResolutionScaled() ||
       GetPath() != Path::kHostRenderTargets) {
     return false;
