@@ -1,6 +1,7 @@
 """Check the standalone archive without a game or personal installation."""
 from pathlib import Path
 import tempfile
+import tomllib
 import unittest
 import zipfile
 
@@ -23,7 +24,16 @@ class PackageTest(unittest.TestCase):
             relative = "xenia/patches/" + name
             self.assertEqual((dest / relative).read_bytes(), expected)
             with zipfile.ZipFile(base / "Graphics6.zip") as archive:
-                self.assertEqual(archive.read("Graphics6/" + relative), expected)
+                packaged = archive.read("Graphics6/" + relative)
+                self.assertEqual(packaged, expected)
+                # The three offsets belong to the prototype. An updated game
+                # shares its title ID but has different code at each offset.
+                patch = tomllib.loads(packaged.decode("utf-8"))
+                self.assertEqual(patch["title_id"].upper(), "534507D4")
+                hashes = patch["hash"]
+                if isinstance(hashes, str):
+                    hashes = [hashes]
+                self.assertEqual({int(h, 16) for h in hashes}, {0xEC12F1293810BF8F})
                 self.assertEqual(
                     sorted(path for path in archive.namelist()
                            if path.startswith("Graphics6/xenia/")),

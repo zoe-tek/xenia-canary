@@ -6,7 +6,17 @@ This review branch starts at [OpenCombas 0aefcb398](https://github.com/OpenComba
 
 The standalone packager copies the tracked Chromehounds patch from [resources/patches](../resources/patches/) into `xenia/patches/` unchanged. Xenia checks both title ID and executable hash before applying the three edits. A patch database load message confirms discovery only. Check the log for individual application messages on a compatible build. The upstream Windows workflow continues to stage the complete resource directory.
 
-To verify the standalone package with the networking submodule initialized, run `python3 opencombas/test_package.py`. It uses a temporary placeholder executable.
+The [Canary prototype patch](https://github.com/xenia-canary/game-patches/blob/main/patches/534507D4%20-%20Chromehounds%20%28prototype%29.patch.toml) identifies `EC12F1293810BF8F` as the prototype. Both tested versions below have different instructions at these addresses. Keep any future version-specific edits in a separate patch with its own verified offsets.
+
+| Guest address | Base game `597AE7DD3F1BC0C2` | Updated game `A3F26A08CE7087ED` |
+| --- | --- | --- |
+| `82770778` | Add | Register move |
+| `8244CA70` | Compare | Load argument for a call |
+| `82441E30` | Register move | Function call followed by a result check |
+
+The Graphics6 return-delay hook checks a separate guest return address (`823A2268`). Shader prewarming and lobby resolution changes run in the emulator. The patch would change game behavior even though none of its addresses coincide with that hook.
+
+To verify the standalone package with Python 3.11 or later and the networking submodule initialized, run `python3 opencombas/test_package.py`. It uses a temporary placeholder executable.
 
 ## Source revisions
 
