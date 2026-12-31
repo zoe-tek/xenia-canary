@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <thread>
 
 #include "third_party/disruptorplus/include/disruptorplus/multi_threaded_claim_strategy.hpp"
 #include "third_party/disruptorplus/include/disruptorplus/ring_buffer.hpp"
@@ -75,6 +77,7 @@ Logger* logger_ = nullptr;
 
 struct LogLine {
   size_t buffer_length;
+  uint64_t timestamp_ms;  // wall-clock (system_clock) ms, captured at log time
   uint32_t thread_id;
   uint16_t _pad_0;  // (2b) padding
   bool terminate;
@@ -349,6 +352,12 @@ class Logger {
           i += needed_count;
 
           if (line.prefix_char) {
+            // Unix epoch (UTC) milliseconds ahead of the prefix so log lines can
+            // be correlated across instances / packet captures.
+            char ts_prefix[24];
+            auto ts_res = fmt::format_to_n(ts_prefix, sizeof(ts_prefix), "{} ",
+                                           line.timestamp_ms);
+            Write(ts_prefix, static_cast<size_t>(ts_res.out - ts_prefix));
             char prefix[] = {
                 line.prefix_char,
                 '>',
@@ -453,6 +462,10 @@ class Logger {
     line.thread_id = thread_id;
     line.prefix_char = prefix_char;
     line.terminate = terminate;
+    line.timestamp_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
 
     rb.Write(&line, sizeof(LogLine));
     if (buffer_length) {
@@ -460,6 +473,51 @@ class Logger {
     }
 
     claim_strategy_.publish(range);
+  }
+
+  // Non-blocking append: claim ring-buffer space WITHOUT waiting. If the buffer
+  // is full, drop the line (return false) instead of spin-waiting like
+  // AppendLine -- for callers that must never stall on logging (e.g. a network
+  // service thread). try_claim may grant FEWER blocks than requested; the
+  // granted slots are still claimed and MUST be published or the consumer
+  // stalls, so we truncate the payload to fit. The LogLine header is < one
+  // block, so at least the header always fits. Returns true only if the whole
+  // line was queued (false = dropped or truncated).
+  bool TryAppendLine(uint32_t thread_id, const char prefix_char,
+                     const char* buffer_data, size_t buffer_length) {
+    const size_t want = BlockCount(sizeof(LogLine) + buffer_length);
+
+    dp::sequence_range range;
+    if (!claim_strategy_.try_claim(want, range) || range.size() == 0) {
+      return false;  // no room -> drop, nothing claimed
+    }
+
+    const size_t granted_bytes = range.size() * kBlockSize;
+    const size_t avail_payload = granted_bytes - sizeof(LogLine);
+    const size_t write_len =
+        buffer_length < avail_payload ? buffer_length : avail_payload;
+
+    RingBuffer rb(buffer_, kBufferSize);
+    rb.set_write_offset(BlockOffset(range.first()));
+    rb.set_read_offset(BlockOffset(range.end()));
+
+    LogLine line = {};
+    line.buffer_length = write_len;
+    line.thread_id = thread_id;
+    line.prefix_char = prefix_char;
+    line.terminate = false;
+    line.timestamp_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+
+    rb.Write(&line, sizeof(LogLine));
+    if (write_len) {
+      rb.Write(buffer_data, write_len);
+    }
+
+    claim_strategy_.publish(range);
+    return write_len == buffer_length;
   }
 };
 
@@ -565,12 +623,42 @@ void logging::AppendLogLine(LogLevel log_level, const char prefix_char,
                       str.data(), str.size());
 }
 
+static std::mutex fatal_error_handler_mutex_;
+static FatalErrorHandler fatal_error_handler_;
+
+void SetFatalErrorHandler(FatalErrorHandler handler) {
+  std::lock_guard<std::mutex> lock(fatal_error_handler_mutex_);
+  fatal_error_handler_ = std::move(handler);
+}
+
+bool logging::AppendLogLineNoBlock(LogLevel log_level, const char prefix_char,
+                                   const std::string_view str,
+                                   uint32_t log_mask) {
+  if (!logger_ || !ShouldLog(log_level, log_mask) || !str.size()) {
+    return false;
+  }
+  return logger_->TryAppendLine(xe::threading::current_thread_id(), prefix_char,
+                                str.data(), str.size());
+}
+
 void FatalError(const std::string_view str) {
   logging::AppendLogLine(LogLevel::Error, 'x', str);
 
-  if (!xe::has_console_attached()) {
-    ShowSimpleMessageBox(SimpleMessageBoxType::Error, str);
+  FatalErrorHandler handler;
+
+  {
+    std::lock_guard<std::mutex> lock(fatal_error_handler_mutex_);
+    handler = fatal_error_handler_;
   }
+
+  // On its own thread, as the failing one may be short of host stack
+  std::thread message_thread([str, &handler] {
+    if (!handler || !handler(str)) {
+      ShowSimpleMessageBox(SimpleMessageBoxType::Error, str);
+    }
+  });
+
+  message_thread.join();
 
   ShutdownLogging();
 
@@ -578,7 +666,8 @@ void FatalError(const std::string_view str) {
   // Throw an error that can be reported to the developers via the store.
   std::abort();
 #else
-  std::exit(EXIT_FAILURE);
+  // Skips static destructors, which would race the still running threads
+  std::quick_exit(EXIT_FAILURE);
 #endif  // XE_PLATFORM_ANDROID
 }
 

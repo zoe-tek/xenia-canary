@@ -153,7 +153,7 @@ using namespace xe::literals;
 
 #define X_MARKETPLACE_CONTENT_ID_LEN                        20
 #define X_MARKETPLACE_ASSET_SIGNATURE_SIZE                  256
-    
+
 #define X_PROPERTY_TYPE_MASK                                0xF0000000
 #define X_PROPERTY_SCOPE_MASK                               0x00008000
 #define X_PROPERTY_ID_MASK                                  0x00007FFF

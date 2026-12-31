@@ -151,6 +151,7 @@ DEFINE_transient_bool(portable, true,
 DECLARE_bool(debug);
 
 DECLARE_bool(discord);
+DECLARE_string(readback_resolve);
 
 DECLARE_int32(discord_presence_user_index);
 
@@ -521,6 +522,10 @@ bool EmulatorApp::OnInitialize() {
   XELOGI("Storage root: {}", storage_root);
 
   config::SetupConfig(storage_root);
+  // The legacy v15 binary used auto. Stock Canary interprets unknown modes as Fast.
+  if (cvars::readback_resolve == "auto") {
+    OVERRIDE_string(readback_resolve, "full");
+  }
 
   // Honor a storage_root set in the config file, which is read only now.
   if (!cvars::storage_root.empty()) {
@@ -625,15 +630,20 @@ void EmulatorApp::OnDestroy() {
   Profiler::Shutdown();
 
   // TODO(Adrian): Close all dialogs in use by emulator window.
-  emulator_window_->ShutdownUpdaterDialog();
+  if (emulator_window_) {
+    emulator_window_->ShutdownUpdaterDialog();
+  }
 
 #pragma region NetplayCleanup
-  emulator_->ShutdownUPnP();
-
-  // Delete sessions on shutdown.
-  emulator_->GetXboxLiveAPI()->DeleteAllSessionsByMac();
-
-  emulator_->GetXboxLiveAPI()->~XLiveAPI();
+  // quick_exit skips normal destruction. Stop transport workers while the
+  // API is still owned by the emulator, including on partial startup.
+  if (emulator_) {
+    emulator_->ShutdownUPnP();
+    if (auto* live = emulator_->GetXboxLiveAPI()) {
+      live->DeleteAllSessionsByMac();
+      live->StopGNS();
+    }
+  }
 
   // Causes crash if multiplexing connections haven't finished.
   // XLiveAPI should destroy the multiplexing handles before cleanup.

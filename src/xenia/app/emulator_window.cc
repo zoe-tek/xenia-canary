@@ -81,7 +81,7 @@ DEFINE_bool(fullscreen, false, "Whether to launch the emulator in fullscreen.",
 DEFINE_bool(controller_hotkeys, false, "Hotkeys for Xbox and PS controllers.",
             "General");
 
-DEFINE_bool(auto_check_updates, true,
+DEFINE_bool(auto_check_updates, false,
             "Automatically check for updates on startup and notify if any are "
             "available.",
             "General");
@@ -183,7 +183,13 @@ using namespace xe::hid;
 using namespace xe::gpu;
 
 constexpr std::string_view kRecentlyPlayedTitlesFilename = "recent.toml";
-constexpr std::string_view kBaseTitle = "Xenia-canary-netplay";
+constexpr std::string_view kBaseTitle = "OpenCombas v15 dev | Xenia Canary";
+
+static const char* ReadbackLabel() {
+  if (cvars::readback_resolve == "full") return "Full (on demand)";
+  if (cvars::readback_resolve == "none") return "None";
+  return "Fast";
+}
 
 EmulatorWindow::EmulatorWindow(Emulator* emulator,
                                ui::WindowedAppContext& app_context,
@@ -380,8 +386,9 @@ void EmulatorWindow::EmulatorWindowListener::OnMouseDown(ui::MouseEvent& e) {
   emulator_window_.OnMouseDown(e);
 }
 
-void EmulatorWindow::EmulatorWindowListener::OnMouseUp(ui::MouseEvent& e) {
-  emulator_window_.OnMouseUp(e);
+void EmulatorWindow::EmulatorWindowListener::OnMouseDoubleClick(
+    ui::MouseEvent& e) {
+  emulator_window_.OnMouseDoubleClick(e);
 }
 
 void EmulatorWindow::EmulatorWindowListener::OnUsbDeviceChanged(
@@ -904,15 +911,6 @@ bool EmulatorWindow::Initialize() {
   // CPU menu.
   auto cpu_menu = MenuItem::Create(MenuItem::Type::kPopup, "&CPU");
   {
-    cpu_menu->AddChild(MenuItem::Create(
-        MenuItem::Type::kString, "&Reset Time Scalar", "Numpad *",
-        std::bind(&EmulatorWindow::CpuTimeScalarReset, this)));
-    cpu_menu->AddChild(MenuItem::Create(
-        MenuItem::Type::kString, "Time Scalar /= 2", "Numpad -",
-        std::bind(&EmulatorWindow::CpuTimeScalarSetHalf, this)));
-    cpu_menu->AddChild(MenuItem::Create(
-        MenuItem::Type::kString, "Time Scalar *= 2", "Numpad +",
-        std::bind(&EmulatorWindow::CpuTimeScalarSetDouble, this)));
   }
 #if XE_OPTION_PROFILING
   cpu_menu->AddChild(MenuItem::Create(MenuItem::Type::kSeparator));
@@ -940,8 +938,11 @@ bool EmulatorWindow::Initialize() {
   // GPU menu.
   auto gpu_menu = MenuItem::Create(MenuItem::Type::kPopup, "&GPU");
   {
+    gpu_menu->AddChild(MenuItem::Create(
+        MenuItem::Type::kString, "Cycle &Readback", "F4",
+        std::bind(&EmulatorWindow::CycleReadbackResolve, this)));
     gpu_menu->AddChild(
-        MenuItem::Create(MenuItem::Type::kString, "&Trace Frame", "F4",
+        MenuItem::Create(MenuItem::Type::kString, "&Trace Frame", "",
                          std::bind(&EmulatorWindow::GpuTraceFrame, this)));
   }
   gpu_menu->AddChild(MenuItem::Create(MenuItem::Type::kSeparator));
@@ -1164,6 +1165,9 @@ void EmulatorWindow::OnKeyDown(ui::KeyEvent& e) {
     return;
   }
 
+  std::string notificationTitle = "";
+  std::string notificationDesc = "";
+
   switch (e.virtual_key()) {
     case ui::VirtualKey::kO: {
       if (!e.is_ctrl_pressed()) {
@@ -1171,22 +1175,15 @@ void EmulatorWindow::OnKeyDown(ui::KeyEvent& e) {
       }
       FileOpen();
     } break;
-    case ui::VirtualKey::kMultiply: {
-      CpuTimeScalarReset();
-    } break;
-    case ui::VirtualKey::kSubtract: {
-      CpuTimeScalarSetHalf();
-    } break;
-    case ui::VirtualKey::kAdd: {
-      CpuTimeScalarSetDouble();
-    } break;
 
     case ui::VirtualKey::kF3: {
       Profiler::ToggleDisplay();
     } break;
 
     case ui::VirtualKey::kF4: {
-      GpuTraceFrame();
+      CycleReadbackResolve();
+      notificationTitle = "Toggle Readback Resolve";
+      notificationDesc = ReadbackLabel();
     } break;
     case ui::VirtualKey::kF5: {
       GpuClearCaches();
@@ -1248,21 +1245,30 @@ void EmulatorWindow::OnKeyDown(ui::KeyEvent& e) {
       return;
   }
 
+  if (!notificationTitle.empty()) {
+    app_context_.CallInUIThread(
+        [imgui_drawer = imgui_drawer(), notificationTitle, notificationDesc]() {
+          new xe::ui::HostNotificationWindow(imgui_drawer, notificationTitle,
+                                             notificationDesc, 0);
+        });
+  }
+
   e.set_handled(true);
 }
 
 void EmulatorWindow::OnMouseDown(const ui::MouseEvent& e) {
-  if (imgui_drawer_->IsAnyDialogOpen()) {
-    return;
-  }
-
   if (e.button() == ui::MouseEvent::Button::kLeft) {
-    ToggleFullscreenOnDoubleClick();
+    was_click_on_game_ = is_click_on_game_;
+    is_click_on_game_ = !imgui_drawer_->IsAnyDialogOpen();
   }
 }
 
-void EmulatorWindow::OnMouseUp(const ui::MouseEvent& e) {
-  last_mouse_up = steady_clock::now();
+void EmulatorWindow::OnMouseDoubleClick(const ui::MouseEvent& e) {
+  // The first click may have closed a dialog.
+  if (e.button() == ui::MouseEvent::Button::kLeft && was_click_on_game_ &&
+      is_click_on_game_ && !cvars::disable_doubleclick_fullscreen) {
+    ToggleFullscreen();
+  }
 }
 
 void EmulatorWindow::TakeScreenshot() {
@@ -1350,36 +1356,6 @@ bool EmulatorWindow::SaveImage(const std::filesystem::path& filepath,
   return true;
 }
 
-void EmulatorWindow::ToggleFullscreenOnDoubleClick() {
-  if (cvars::disable_doubleclick_fullscreen) {
-    return;
-  }
-
-  // this function tests if user has double clicked.
-  // if double click was achieved the fullscreen gets toggled
-  const auto now = steady_clock::now();  // current mouse event time
-  constexpr int16_t mouse_down_max_threshold = 250;
-  constexpr int16_t mouse_up_max_threshold = 250;
-  constexpr int16_t mouse_up_down_max_delta = 100;
-  // max delta to prevent 'chaining' of double clicks with next mouse events
-
-  const auto last_mouse_down_delta = diff_in_ms(now, last_mouse_down);
-  if (last_mouse_down_delta >= mouse_down_max_threshold) {
-    last_mouse_down = now;
-    return;
-  }
-
-  const auto last_mouse_up_delta = diff_in_ms(now, last_mouse_up);
-  const auto mouse_event_deltas = diff_in_ms(last_mouse_up, last_mouse_down);
-  if (last_mouse_up_delta >= mouse_up_max_threshold) {
-    return;
-  }
-
-  if (mouse_event_deltas < mouse_up_down_max_delta) {
-    ToggleFullscreen();
-  }
-}
-
 void EmulatorWindow::FileDrop(const std::filesystem::path& path) {
   if (!emulator_initialized_) {
     return;
@@ -1396,6 +1372,12 @@ void EmulatorWindow::FileOpen() {
   file_picker->set_type(ui::FilePicker::Type::kFile);
   file_picker->set_multi_selection(false);
   file_picker->set_title("Select Content Package");
+
+  if (!recently_launched_titles_.empty()) {
+    file_picker->set_initial_directory(
+        recently_launched_titles_.front().path_to_file.parent_path());
+  }
+
   file_picker->set_extensions({
       {"Supported Files", "*.iso;*.xex;*.zar;*.*"},
       {"Disc Image (*.iso)", "*.iso"},
@@ -1418,6 +1400,7 @@ void EmulatorWindow::FileClose() {
   emulator_->TerminateTitle();
   ClearLoaderData();
   UpdateTitle();
+  UpdateCursorVisibility();
 }
 
 void EmulatorWindow::ExitToDashboard() {
@@ -1789,7 +1772,18 @@ void EmulatorWindow::SetFullscreen(bool fullscreen_) {
   OVERRIDE_bool(fullscreen, fullscreen_);
 
   window_->SetFullscreen(fullscreen_);
-  window_->SetCursorVisibility(fullscreen_
+
+  if (fullscreen_) {
+    // Setting auto-hide again would do nothing, so reset it first.
+    window_->SetCursorVisibility(ui::Window::CursorVisibility::kVisible);
+  }
+
+  UpdateCursorVisibility();
+}
+
+void EmulatorWindow::UpdateCursorVisibility() {
+  window_->SetCursorVisibility(window_->IsFullscreen() ||
+                                       emulator_->is_title_open()
                                    ? ui::Window::CursorVisibility::kAutoHidden
                                    : ui::Window::CursorVisibility::kVisible);
 }
@@ -2100,6 +2094,7 @@ void EmulatorWindow::ShowBuildCommit() {
 void EmulatorWindow::UpdateTitle() {
   xe::StringBuffer sb;
   sb.Append(base_title_);
+  sb.AppendFormat(" | Readback: {}", ReadbackLabel());
 
   // Title information, if available
   if (emulator()->is_title_open()) {
@@ -2222,20 +2217,6 @@ const std::map<int, EmulatorWindow::ControllerHotKey> controller_hotkey_map = {
          EmulatorWindow::ButtonFunctions::ToggleControllerVibration,
          "Left Shoulder + Guide = Toggle Controller Vibration", true)},
 
-    // CPU Time Scalar with no rumble feedback
-    {X_INPUT_GAMEPAD_DPAD_DOWN | X_INPUT_GAMEPAD_GUIDE,
-     EmulatorWindow::ControllerHotKey(
-         EmulatorWindow::ButtonFunctions::CpuTimeScalarSetHalf,
-         "D-PAD Down + Guide = Half CPU Scalar")},
-    {X_INPUT_GAMEPAD_DPAD_UP | X_INPUT_GAMEPAD_GUIDE,
-     EmulatorWindow::ControllerHotKey(
-         EmulatorWindow::ButtonFunctions::CpuTimeScalarSetDouble,
-         "D-PAD Up + Guide = Double CPU Scalar")},
-    {X_INPUT_GAMEPAD_DPAD_RIGHT | X_INPUT_GAMEPAD_GUIDE,
-     EmulatorWindow::ControllerHotKey(
-         EmulatorWindow::ButtonFunctions::CpuTimeScalarReset,
-         "D-PAD Right + Guide = Reset CPU Scalar")},
-
     // non-pass through hotkeys
     {X_INPUT_GAMEPAD_Y, EmulatorWindow::ControllerHotKey(
                             EmulatorWindow::ButtonFunctions::ToggleFullscreen,
@@ -2341,30 +2322,10 @@ EmulatorWindow::ControllerHotKey EmulatorWindow::ProcessControllerHotkey(
       CycleReadbackResolve();
 
       notificationTitle = "Readback Resolve Mode";
-      notificationDesc = cvars::readback_resolve;
+      notificationDesc = ReadbackLabel();
 
       // Extra Sleep
       xe::threading::Sleep(delay);
-      break;
-    case ButtonFunctions::CpuTimeScalarSetHalf:
-      CpuTimeScalarSetHalf();
-
-      notificationTitle = "Time Scalar";
-      notificationDesc =
-          fmt::format("Decreased to {}", Clock::guest_time_scalar());
-      break;
-    case ButtonFunctions::CpuTimeScalarSetDouble:
-      CpuTimeScalarSetDouble();
-
-      notificationTitle = "Time Scalar";
-      notificationDesc =
-          fmt::format("Increased to {}", Clock::guest_time_scalar());
-      break;
-    case ButtonFunctions::CpuTimeScalarReset:
-      CpuTimeScalarReset();
-
-      notificationTitle = "Time Scalar";
-      notificationDesc = fmt::format("Reset to {}", Clock::guest_time_scalar());
       break;
     case ButtonFunctions::ClearGPUCache:
       GpuClearCaches();
@@ -2540,6 +2501,7 @@ void EmulatorWindow::CycleReadbackResolve() {
   } else {
     gpu::SetReadbackResolveMode("fast");
   }
+  UpdateTitle();
 }
 
 void EmulatorWindow::DisplayHotKeysConfig() {
@@ -2656,6 +2618,7 @@ xe::X_STATUS EmulatorWindow::RunTitle(
   }
 
   auto result = emulator_->LaunchPath(abs_path);
+  UpdateCursorVisibility();
 
   disable_hotkeys_ = false;
 
@@ -2701,6 +2664,7 @@ xe::X_STATUS EmulatorWindow::LaunchNextTitle() {
   if (result != X_STATUS_SUCCESS) {
     ClearLoaderData();
     UpdateTitle();
+    UpdateCursorVisibility();
     XELOGE("Failed to launch {} requested by the title: {:08X}",
            xe::path_to_utf8(host_path), result);
     new xe::ui::HostNotificationWindow(

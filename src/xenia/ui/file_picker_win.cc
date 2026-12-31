@@ -11,7 +11,7 @@
 #include "xenia/base/platform_win.h"
 #include "xenia/base/string.h"
 #include "xenia/ui/file_picker.h"
-#include "xenia/ui/window_win.h"
+#include "xenia/ui/window.h"
 
 // Microsoft headers after platform_win.h.
 #include <wrl/client.h>
@@ -29,7 +29,7 @@ class Win32FilePicker : public FilePicker {
  private:
 };
 
-std::unique_ptr<FilePicker> FilePicker::Create() {
+std::unique_ptr<FilePicker> CreatePlatformFilePicker() {
   return std::make_unique<Win32FilePicker>();
 }
 
@@ -166,6 +166,15 @@ bool Win32FilePicker::Show(Window* parent_window) {
     return false;
   }
 
+  if (!initial_directory().empty()) {
+    Microsoft::WRL::ComPtr<IShellItem> folder;
+
+    if (SUCCEEDED(SHCreateItemFromParsingName(
+            initial_directory().c_str(), nullptr, IID_PPV_ARGS(&folder)))) {
+      file_dialog->SetFolder(folder.Get());
+    }
+  }
+
   DWORD flags;
   hr = file_dialog->GetOptions(&flags);
   if (!SUCCEEDED(hr)) {
@@ -224,7 +233,7 @@ bool Win32FilePicker::Show(Window* parent_window) {
 
   // Show the dialog modally.
   hr = file_dialog->Show(
-      parent_window ? static_cast<const Win32Window*>(parent_window)->hwnd()
+      parent_window ? static_cast<HWND>(parent_window->GetNativeHandle())
                     : nullptr);
   file_dialog->Unadvise(cookie);
   if (!SUCCEEDED(hr)) {

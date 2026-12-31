@@ -1,0 +1,27 @@
+[Config]
+defaults_date = 2026102012
+
+[General]
+auto_check_updates = false
+
+[GPU]
+gpu = "d3d12"
+draw_resolution_scale_x = 1
+draw_resolution_scale_y = 1
+readback_resolve = "full"
+readback_resolve_watch_fallback = 64
+readback_memexport = false
+
+[Live]
+# Start offline. The multiplayer launcher opts into Live for that run.
+network_mode = 0
+api_address = "https://war.opencombas.org/"
+api_list = "https://war.opencombas.org/"
+gns = true
+gns_signaling_url = "wss://war.opencombas.org/relay"
+gns_unified_stream = true
+gns_enable_relay = true
+gns_ice_ipv6 = false
+gns_log_packets = false
+gns_log_verbose = false
+upnp = false

@@ -26,14 +26,6 @@
 namespace xe {
 namespace ui {
 
-std::unique_ptr<Window> Window::Create(WindowedAppContext& app_context,
-                                       const std::string_view title,
-                                       uint32_t desired_logical_width,
-                                       uint32_t desired_logical_height) {
-  return std::make_unique<Win32Window>(
-      app_context, title, desired_logical_width, desired_logical_height);
-}
-
 Win32Window::Win32Window(WindowedAppContext& app_context,
                          const std::string_view title,
                          uint32_t desired_logical_width,
@@ -77,7 +69,7 @@ bool Win32Window::OpenImpl() {
   if (!has_registered_class) {
     WNDCLASSEXW wcex;
     wcex.cbSize = sizeof(wcex);
-    wcex.style = CS_HREDRAW | CS_VREDRAW | CS_OWNDC;
+    wcex.style = CS_HREDRAW | CS_VREDRAW | CS_OWNDC | CS_DBLCLKS;
     wcex.lpfnWndProc = Win32Window::WndProcThunk;
     wcex.cbClsExtra = 0;
     wcex.cbWndExtra = 0;
@@ -913,18 +905,22 @@ bool Win32Window::HandleMouse(UINT message, WPARAM wParam, LPARAM lParam,
   int32_t scroll_y = 0;
   switch (message) {
     case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
     case WM_LBUTTONUP:
       button = MouseEvent::Button::kLeft;
       break;
     case WM_RBUTTONDOWN:
+    case WM_RBUTTONDBLCLK:
     case WM_RBUTTONUP:
       button = MouseEvent::Button::kRight;
       break;
     case WM_MBUTTONDOWN:
+    case WM_MBUTTONDBLCLK:
     case WM_MBUTTONUP:
       button = MouseEvent::Button::kMiddle;
       break;
     case WM_XBUTTONDOWN:
+    case WM_XBUTTONDBLCLK:
     case WM_XBUTTONUP:
       switch (GET_XBUTTON_WPARAM(wParam)) {
         case XBUTTON1:
@@ -961,6 +957,19 @@ bool Win32Window::HandleMouse(UINT message, WPARAM wParam, LPARAM lParam,
     case WM_XBUTTONDOWN:
       OnMouseDown(e, destruction_receiver);
       break;
+    case WM_LBUTTONDBLCLK:
+    case WM_RBUTTONDBLCLK:
+    case WM_MBUTTONDBLCLK:
+    case WM_XBUTTONDBLCLK: {
+      OnMouseDown(e, destruction_receiver);
+
+      if (destruction_receiver.IsWindowDestroyed()) {
+        break;
+      }
+
+      MouseEvent double_click(this, button, client_pos.x, client_pos.y);
+      OnMouseDoubleClick(double_click, destruction_receiver);
+    } break;
     case WM_LBUTTONUP:
     case WM_RBUTTONUP:
     case WM_MBUTTONUP:
@@ -1192,6 +1201,39 @@ LRESULT Win32Window::WndProc(HWND hWnd, UINT message, WPARAM wParam,
         }
       }
     } break;
+    case WM_GETDPISCALEDSIZE: {
+      // By default, the entire window rectangle is scaled linearly, but the
+      // non-client area isn't, so the client area would get a slightly
+      // different size and aspect ratio. Scale only the client area instead.
+      if (IsFullscreen() || IsZoomed(hwnd_)) {
+        break;
+      }
+
+      RECT rect;
+      if (!GetClientRect(hwnd_, &rect)) {
+        break;
+      }
+
+      const UINT new_dpi = UINT(wParam);
+
+      // Rounding to the nearest so moving between monitors back and forth
+      // doesn't gradually change the size.
+      rect.right = ConvertPositionDpi(rect.right, new_dpi, dpi_);
+      rect.bottom = ConvertPositionDpi(rect.bottom, new_dpi, dpi_);
+
+      if (!AdjustWindowRectangle(rect, GetWindowLong(hwnd_, GWL_STYLE),
+                                 BOOL(GetMainMenu() != nullptr),
+                                 GetWindowLong(hwnd_, GWL_EXSTYLE), new_dpi)) {
+        break;
+      }
+
+      auto new_size = reinterpret_cast<SIZE*>(lParam);
+      new_size->cx = rect.right - rect.left;
+      new_size->cy = rect.bottom - rect.top;
+
+      return TRUE;
+    } break;
+
     case WM_DPICHANGED: {
       // Note that for some reason, WM_DPICHANGED is not sent when the window is
       // borderless fullscreen with per-monitor DPI awareness v1.
@@ -1373,13 +1415,6 @@ LRESULT CALLBACK Win32Window::WndProcThunk(HWND hWnd, UINT message,
     }
   }
   return DefWindowProc(hWnd, message, wParam, lParam);
-}
-
-std::unique_ptr<ui::MenuItem> MenuItem::Create(Type type,
-                                               const std::string& text,
-                                               const std::string& hotkey,
-                                               std::function<void()> callback) {
-  return std::make_unique<Win32MenuItem>(type, text, hotkey, callback);
 }
 
 Win32MenuItem::Win32MenuItem(Type type, const std::string& text,

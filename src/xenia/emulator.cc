@@ -46,6 +46,7 @@
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/xam/achievement_manager.h"
 #include "xenia/kernel/xam/xam_module.h"
+#include "xenia/kernel/xam/xam_ui.h"
 #include "xenia/kernel/xam/xdbf/spa_info.h"
 #include "xenia/kernel/xbdm/xbdm_module.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_module.h"
@@ -186,6 +187,10 @@ Emulator::Emulator(const std::filesystem::path& command_line,
 Emulator::~Emulator() {
   // Note that we delete things in the reverse order they were initialized.
 
+  if (display_window_) {
+    xe::SetFatalErrorHandler(nullptr);
+  }
+
   // Give the systems time to shutdown before we delete them.
   if (graphics_system_) {
     graphics_system_->Shutdown();
@@ -225,6 +230,18 @@ X_STATUS Emulator::Setup(
 
   display_window_ = display_window;
   imgui_drawer_ = imgui_drawer;
+
+  if (display_window_) {
+    xe::SetFatalErrorHandler([this](std::string_view message) {
+      xe::ui::CrashReport report;
+      report.heading = "A fatal error occurred";
+      report.description =
+          "Emulation cannot continue and will close. Copy the details or "
+          "attach the log when reporting this error.";
+      report.details.emplace_back("Error", std::string(message));
+      return ShowNativeCrashDialog(std::move(report));
+    });
+  }
 
   // Initialize clock.
   // 360 uses a 50MHz clock.
@@ -1411,10 +1428,9 @@ const std::filesystem::path Emulator::GetNewDiscPath(
   ui::Window* window = display_window();
   if (window && !window->app_context().IsInUIThread()) {
     std::filesystem::path path;
-    if (!window->app_context().CallInUIThreadSynchronous(
-            [this, &window_message, &path]() {
-              path = ShowDiscPicker(window_message);
-            })) {
+    if (!kernel::xam::CallInUIThreadForTitle([this, &window_message, &path]() {
+          path = ShowDiscPicker(window_message);
+        })) {
       return std::filesystem::path();
     }
     return path;
@@ -1544,9 +1560,9 @@ void Emulator::AddCrashReportContext(ui::CrashReport& report) {
 
   report.details.insert(report.details.begin(), title_details.begin(),
                         title_details.end());
-  report.details.emplace_back("Xenia build", XE_BUILD_BRANCH
-                              "@" XE_BUILD_COMMIT_SHORT " on " XE_BUILD_DATE);
   report.details.emplace_back("Platform", xe::GetPlatformDescription());
+  report.details.emplace_back(
+      "Build", XE_BUILD_BRANCH "@" XE_BUILD_COMMIT_SHORT " on " XE_BUILD_DATE);
 }
 
 void Emulator::ShowCrashDialog(ui::CrashReport report) {
@@ -1811,6 +1827,7 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
   title_name_ = "";
   title_version_ = "";
   display_window_->SetIcon(nullptr, 0);
+  config::ResetGameConfig();
 
   // Allow xam to request module loads.
   auto xam = kernel_state()->GetKernelModule<kernel::xam::XamModule>("xam.xex");
@@ -1832,6 +1849,20 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
     kernel_state_->UnloadUserModule(module, false);
     XELOGE("Failed to load user module {}", path);
     return X_STATUS_NOT_SUPPORTED;
+  }
+
+  // Load the per-game configuration file and make sure updates are handled by
+  // the callbacks. The title update and patches already depend on it.
+  if (module->title_id()) {
+    config::LoadGameConfig(fmt::format("{:08X}", module->title_id()));
+    assert_true(game_config_load_callback_loop_next_index_ == SIZE_MAX);
+    game_config_load_callback_loop_next_index_ = 0;
+    while (game_config_load_callback_loop_next_index_ <
+           game_config_load_callbacks_.size()) {
+      game_config_load_callbacks_[game_config_load_callback_loop_next_index_++]
+          ->PostGameConfigLoad();
+    }
+    game_config_load_callback_loop_next_index_ = SIZE_MAX;
   }
 
   X_RESULT result = kernel_state_->ApplyTitleUpdate(module);
@@ -1869,20 +1900,6 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
 
   // Try and load the resource database (xex only).
   if (module->title_id()) {
-    auto title_id = fmt::format("{:08X}", module->title_id());
-
-    // Load the per-game configuration file and make sure updates are handled
-    // by the callbacks.
-    config::LoadGameConfig(title_id);
-    assert_true(game_config_load_callback_loop_next_index_ == SIZE_MAX);
-    game_config_load_callback_loop_next_index_ = 0;
-    while (game_config_load_callback_loop_next_index_ <
-           game_config_load_callbacks_.size()) {
-      game_config_load_callbacks_[game_config_load_callback_loop_next_index_++]
-          ->PostGameConfigLoad();
-    }
-    game_config_load_callback_loop_next_index_ = SIZE_MAX;
-
     const auto db = kernel_state_->module_xdbf(module);
 
     game_info_database_ =
