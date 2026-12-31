@@ -1,3 +1,11 @@
+# OpenCombas v15 Graphics5 · experimental fork
+
+[Developer guide and review links](opencombas/README.md) · [Graphics settings and test checklist](opencombas/portable/README.txt)
+
+This branch combines the OpenCombas v13.1 multiplayer client with newer Canary rendering and Netplay code. It includes the Graphics5 garage, shader, trial return and performance changes. Supply your own game and required title updates separately.
+
+---
+
 <p align="center">
     <a href="https://github.com/xenia-canary/xenia-canary/tree/canary_experimental/assets/icon">
         <img height="256px" src="https://raw.githubusercontent.com/xenia-canary/xenia/master/assets/icon/256.png" />
