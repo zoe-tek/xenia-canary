@@ -1225,20 +1225,22 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   // variable refresh rate may be used where it's available.
   // Note: If the priorities here are changes, update the cvar descriptions.
   if (cvars::vulkan_allow_present_mode_immediate &&
-      std::find(present_modes.cbegin(), present_modes.cend(),
-                VK_PRESENT_MODE_IMMEDIATE_KHR) != present_modes.cend()) {
+      std::ranges::find(std::as_const(present_modes),
+                        VK_PRESENT_MODE_IMMEDIATE_KHR) !=
+          present_modes.cend()) {
     // Allowing tearing to reduce latency, and possibly variable refresh rate
     // (though on Windows with borderless fullscreen, GDI copying is used
     // instead of independent flip, so it's not supported there).
     swapchain_create_info.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
   } else if (cvars::vulkan_allow_present_mode_mailbox &&
-             std::find(present_modes.cbegin(), present_modes.cend(),
-                       VK_PRESENT_MODE_MAILBOX_KHR) != present_modes.cend()) {
+             std::ranges::find(std::as_const(present_modes),
+                               VK_PRESENT_MODE_MAILBOX_KHR) !=
+                 present_modes.cend()) {
     // Allowing dropping frames to reduce latency, but no tearing.
     swapchain_create_info.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
   } else if (cvars::vulkan_allow_present_mode_fifo_relaxed &&
-             std::find(present_modes.cbegin(), present_modes.cend(),
-                       VK_PRESENT_MODE_FIFO_RELAXED_KHR) !=
+             std::ranges::find(std::as_const(present_modes),
+                               VK_PRESENT_MODE_FIFO_RELAXED_KHR) !=
                  present_modes.cend()) {
     // Limiting the frame rate, but lets too long frames cause tearing not to
     // make the latency even worse.
@@ -2016,6 +2018,45 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
                               &swapchain_image_clear_attachment, 1,
                               &swapchain_image_clear_rectangle);
     swapchain_image_clear_needed = false;
+  }
+
+  // The frame rate overlay goes over the guest output, under the UI.
+  if (guest_output_image) {
+    size_t shadow_count;
+    const std::vector<GuestOutputPaintFlow::ClearRectangle>& overlay =
+        LayOutFrameRateOverlay(paint_context_.swapchain_extent.width,
+                               paint_context_.swapchain_extent.height,
+                               shadow_count);
+
+    frame_rate_overlay_rects_.clear();
+    for (const GuestOutputPaintFlow::ClearRectangle& rectangle : overlay) {
+      VkClearRect& rect = frame_rate_overlay_rects_.emplace_back();
+      rect.rect.offset.x = int32_t(rectangle.x);
+      rect.rect.offset.y = int32_t(rectangle.y);
+      rect.rect.extent.width = rectangle.width;
+      rect.rect.extent.height = rectangle.height;
+      rect.baseArrayLayer = 0;
+      rect.layerCount = 1;
+    }
+
+    VkClearAttachment overlay_attachment;
+    overlay_attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    overlay_attachment.colorAttachment = 0;
+
+    if (shadow_count) {
+      overlay_attachment.clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+      dfn.vkCmdClearAttachments(draw_command_buffer, 1, &overlay_attachment,
+                                uint32_t(shadow_count),
+                                frame_rate_overlay_rects_.data());
+    }
+
+    if (frame_rate_overlay_rects_.size() > shadow_count) {
+      overlay_attachment.clearValue.color = {{1.0f, 1.0f, 1.0f, 1.0f}};
+      dfn.vkCmdClearAttachments(
+          draw_command_buffer, 1, &overlay_attachment,
+          uint32_t(frame_rate_overlay_rects_.size() - shadow_count),
+          frame_rate_overlay_rects_.data() + shadow_count);
+    }
   }
 
   if (execute_ui_drawers) {

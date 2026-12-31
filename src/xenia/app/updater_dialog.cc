@@ -7,6 +7,8 @@
  ******************************************************************************
  */
 
+#include <sstream>
+
 #include "third_party/imgui/imgui_internal.h"
 
 #include "version.h"
@@ -144,8 +146,6 @@ void UpdaterDialog::OnDraw(ImGuiIO& io) {
       (checked_for_updates_ && !update_check_result_.update_available)) {
     ImGui::SetNextWindowSizeConstraints(ImVec2(300, -1), ImVec2(300, -1));
   } else {
-    // Using -1 for y with SetWindowFontScale causes Separator to appear thin.
-    // Ideally use a larger font instead of using SetWindowFontScale.
     ImGui::SetNextWindowSizeConstraints(ImVec2(450, -1), ImVec2(450, -1));
   }
 #endif
@@ -153,12 +153,12 @@ void UpdaterDialog::OnDraw(ImGuiIO& io) {
   if (ImGui::BeginPopupModal(
           "Updater", &updater_opened_,
           ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)) {
-    ImGui::SetWindowFontScale(1.05f);
+    ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.05f);
 
 #ifdef DEBUG
     ImGui::Text("This is a debug build, therefore updates are unavailable.");
 
-    ImGui::SetWindowFontScale(1.0f);
+    ImGui::PopFont();
 
     ImGui::EndPopup();
   }
@@ -316,7 +316,7 @@ void UpdaterDialog::OnDraw(ImGuiIO& io) {
         ImDrawList* draw_list = ImGui::GetWindowDrawList();
 
         draw_list->AddRect(muli_input_text_pos, end_pos,
-                           IM_COL32(50, 96, 168, 200), 0.0f, 0, 3.0f);
+                           IM_COL32(50, 96, 168, 200), 0.0f, 3.0f);
       }
 
       if (stable_toggle_) {
@@ -594,7 +594,8 @@ void UpdaterDialog::OnDraw(ImGuiIO& io) {
         case HTTP_STATUS_CODE::HTTP_FORBIDDEN: {
           ImGui::Spacing();
           ImGui::Text("Failed to check for updates!");
-          ImGui::Text("You're rate limited from GitHub, try again later.");
+          ImGui::TextWrapped(
+              "You're rate limited from GitHub, try again later.");
           ImGui::Spacing();
         } break;
         case HTTP_STATUS_CODE::HTTP_NOT_FOUND: {
@@ -624,7 +625,7 @@ void UpdaterDialog::OnDraw(ImGuiIO& io) {
       }
     }
 
-    ImGui::SetWindowFontScale(1.0f);
+    ImGui::PopFont();
 
     ImGui::EndPopup();
   }
@@ -701,7 +702,7 @@ void UpdaterCompletionDialog::OnDraw(ImGuiIO& io) {
     float btn_width = (ImGui::GetContentRegionAvail().x * 0.5f) -
                       (ImGui::GetStyle().ItemSpacing.x * 0.5f);
 
-    ImGui::SetWindowFontScale(1.05f);
+    ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.05f);
 
     if (!updated_) {
       const std::string desc = "Automatic update failed.";
@@ -747,7 +748,7 @@ void UpdaterCompletionDialog::OnDraw(ImGuiIO& io) {
         ImGui::OpenPopup("Update Log");
       }
 
-      // SetWindowFontScale causes vertical scroll bar to show so we use
+      // The larger font causes vertical scroll bar to show so we use
       // ImGuiWindowFlags_NoScrollbar
 
       ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
@@ -793,7 +794,7 @@ void UpdaterCompletionDialog::OnDraw(ImGuiIO& io) {
         ImDrawList* draw_list = ImGui::GetWindowDrawList();
 
         draw_list->AddRect(muli_input_text_pos, end_pos,
-                           IM_COL32(50, 96, 168, 200), 0.0f, 0, 3.0f);
+                           IM_COL32(50, 96, 168, 200), 0.0f, 3.0f);
 
         std::string copy_btn = "";
 
@@ -837,7 +838,7 @@ void UpdaterCompletionDialog::OnDraw(ImGuiIO& io) {
       ImGui::Text("3. Delete the zip file.");
     }
 
-    ImGui::SetWindowFontScale(1.0f);
+    ImGui::PopFont();
 
     ImGui::EndPopup();
   }

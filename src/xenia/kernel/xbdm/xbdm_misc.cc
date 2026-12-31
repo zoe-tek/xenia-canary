@@ -10,7 +10,6 @@
 #include "xenia/kernel/xbdm/xbdm_misc.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/string_util.h"
-#include "xenia/cpu/processor.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xbdm/xbdm_private.h"
@@ -23,9 +22,10 @@ DECLARE_bool(debug);
 
 DEFINE_bool(force_mount_devkit, false, "Force devkit mount", "Storage");
 
-DEFINE_int32(console_type, 0,
-             "Console Type Identifier: 0 - Development Kit, 1 - Test Kit",
-             "Kernel");
+DEFINE_int32(
+    console_type, -1,
+    "Console Type Identifier: -1 - Retail, 0 - Development Kit, 1 - Test Kit",
+    "Kernel");
 
 namespace xe {
 namespace kernel {
@@ -81,13 +81,6 @@ DECLARE_XBDM_EXPORT1(DmIsDebuggerPresent, kDebug, kStub);
 dword_result_t DmSendNotificationString_entry(lpstring_t notify_string_ptr) {
   if (!notify_string_ptr) {
     return X_E_INVALIDARG;
-  }
-
-  XELOGI("(DmSendNotificationString) {}", notify_string_ptr.value());
-
-  if (cpu::DebugListener* listener =
-          kernel_state()->processor()->debug_listener()) {
-    listener->OnDebugPrint(notify_string_ptr.value());
   }
 
   return XBDM_SUCCESSFUL;

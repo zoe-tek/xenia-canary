@@ -33,7 +33,8 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
-  const uintmax_t* stream = (const uintmax_t*)command_stream_.data();
+  const uintmax_t* stream =
+      reinterpret_cast<const uintmax_t*>(command_stream_.data());
   size_t stream_remaining = command_stream_.size() / sizeof(uintmax_t);
   ID3D12PipelineState* current_pipeline_state = nullptr;
   while (stream_remaining != 0) {
@@ -135,6 +136,12 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
             args.query_heap, args.query_type, args.start_index,
             args.query_count, args.destination_buffer, args.destination_offset);
       } break;
+      case Command::kD3DSetPredication: {
+        auto& args =
+            *reinterpret_cast<const D3DSetPredicationArguments*>(stream);
+        command_list->SetPredication(args.buffer, args.aligned_buffer_offset,
+                                     args.operation);
+      } break;
       case Command::kD3DIASetIndexBuffer: {
         auto view = reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(stream);
         command_list->IASetIndexBuffer(
@@ -168,6 +175,19 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
       } break;
       case Command::kD3DOMSetStencilRef: {
         command_list->OMSetStencilRef(*reinterpret_cast<const UINT*>(stream));
+      } break;
+      case Command::kD3DResolveSubresourceRegion: {
+        if (command_list_1 != nullptr) {
+          auto& args =
+              *reinterpret_cast<const D3DResolveSubresourceRegionArguments*>(
+                  stream);
+          command_list_1->ResolveSubresourceRegion(
+              args.dst_resource, args.dst_subresource, args.dst_x, args.dst_y,
+              args.src_resource, args.src_subresource,
+              args.has_src_rect ? const_cast<D3D12_RECT*>(&args.src_rect)
+                                : nullptr,
+              args.format, args.resolve_mode);
+        }
       } break;
       case Command::kD3DResourceBarrier: {
         static_assert(alignof(D3D12_RESOURCE_BARRIER) <= alignof(uintmax_t));

@@ -11,6 +11,8 @@
 
 #include "xenia/kernel/xam/apps/xlivebase_app.h"
 
+#include <regex>
+
 #include <xenia/kernel/util/xex2_info.h>
 #include "xenia/base/logging.h"
 #include "xenia/emulator.h"

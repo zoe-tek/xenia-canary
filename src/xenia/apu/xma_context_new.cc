@@ -122,6 +122,12 @@ bool XmaContextNew::Work() {
   XMA_CONTEXT_DATA data(context_ptr);
   const XMA_CONTEXT_DATA initial_data = data;
 
+  // A read offset this decoder didn't store means the game set a decode
+  // position, so drop what is left of the frame it was decoding.
+  if (data.input_buffer_read_offset != last_stored_read_offset_) {
+    current_frame_remaining_subframes_ = 0;
+  }
+
   if (!data.output_buffer_valid) {
     return true;
   }
@@ -153,24 +159,28 @@ bool XmaContextNew::Work() {
   // formula) was far too restrictive: games like TGM Ace use
   // subframe_decode_count=2 on a small ring buffer and never had 8 free
   // blocks available, causing the decoder to permanently stall.
+  // Re-read each pass: Decode() clears output_buffer_padding once it has
+  // skipped a decode position's leading subframes.
   const uint32_t effective_sdc =
       std::max(static_cast<uint32_t>(1), data.subframe_decode_count);
-  const int32_t minimum_subframe_decode_count =
-      static_cast<int32_t>(effective_sdc) + data.output_buffer_padding;
+  const auto minimum_subframe_decode_count = [&]() {
+    return static_cast<int32_t>(effective_sdc) +
+           static_cast<int32_t>(data.output_buffer_padding);
+  };
 
   // We don't have enough space to even make one pass
   // Waiting for decoder to return more space.
-  if (minimum_subframe_decode_count >
+  if (minimum_subframe_decode_count() >
       remaining_subframe_blocks_in_output_buffer_) {
-    XELOGD("XmaContext {}: No space for subframe decoding {}/{}!", id(),
-           minimum_subframe_decode_count,
-           remaining_subframe_blocks_in_output_buffer_);
+    XELOGAPU("XmaContext {}: No space for subframe decoding {}/{}!", id(),
+             minimum_subframe_decode_count(),
+             remaining_subframe_blocks_in_output_buffer_);
     StoreContextMerged(data, initial_data, context_ptr);
     return true;
   }
 
   while (remaining_subframe_blocks_in_output_buffer_ >=
-         minimum_subframe_decode_count) {
+         minimum_subframe_decode_count()) {
     XELOGAPU(
         "XmaContext {}: Write Count: {}, Capacity: {} - {} {} Subframes: {} "
         "Padding: {}",
@@ -186,7 +196,14 @@ bool XmaContextNew::Work() {
     Decode(&data);
     Consume(&output_rb, &data);
 
-    if (!data.IsAnyInputBufferValid() || data.error_status == 4) {
+    // Don't abandon a partially consumed frame. Consume() hands over at most
+    // subframe_decode_count blocks per pass so the pass that exhausts the
+    // input typically leaves the rest of the frame undelivered. Work() has
+    // already cleared is_enabled_ and only XMAEnableContext sets it again.
+    // Game polling for the remainder therefore never kicks and nothing
+    // else can ever deliver it so keep draining until the frame is out.
+    if ((!data.IsAnyInputBufferValid() || data.error_status == 4) &&
+        current_frame_remaining_subframes_ == 0) {
       XELOGAPU(
           "XmaContext {}: Work loop exit - buffers_valid={} error_status={}",
           id(), data.IsAnyInputBufferValid(), data.error_status);
@@ -261,6 +278,11 @@ void XmaContextNew::ClearLocked(XMA_CONTEXT_DATA* data) {
   current_frame_remaining_subframes_ = 0;
   loop_frame_output_limit_ = 0;
   loop_start_skip_pending_ = false;
+  last_stored_read_offset_ = UINT32_MAX;
+
+  // Flushing keeps the decoder's overlap history, so recreate the decoder for
+  // the next stream.
+  reset_decoder_ = true;
 }
 
 void XmaContextNew::Disable() { set_is_enabled(false); }
@@ -272,6 +294,8 @@ void XmaContextNew::Release() {
 
   set_is_allocated(false);
   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
+  current_frame_remaining_subframes_ = 0;
+  last_stored_read_offset_ = UINT32_MAX;
   std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));  // Zero it.
 }
 
@@ -394,15 +418,10 @@ void XmaContextNew::Decode(XMA_CONTEXT_DATA* data) {
 
   input_buffer_.fill(0);
 
-  // Detect if we're about to decode the loop end frame (before
-  // UpdateLoopStatus may reset the offset).
-  bool is_loop_end_frame = false;
-  if (data->loop_count > 0) {
-    const uint32_t loop_end = std::max(kBitsPerPacketHeader, data->loop_end);
-    is_loop_end_frame = (data->input_buffer_read_offset == loop_end);
-  }
-
-  UpdateLoopStatus(data);
+  // Each pass decodes the loop end frame before jumping back to loop_start,
+  // so UpdateLoopStatus runs after it is decoded.
+  const bool is_loop_end_frame =
+      HasLoopEnd(data) && data->input_buffer_read_offset == data->loop_end;
 
   if (!data->output_buffer_block_count) {
     XELOGE("XmaContext {}: Error - Received 0 for output_buffer_block_count!",
@@ -483,10 +502,6 @@ void XmaContextNew::Decode(XMA_CONTEXT_DATA* data) {
 
   // Frame header split across packet boundary — combine packets to read
   // the full 15-bit header and resolve the real frame size.
-  // Only detected for XMA2 packets where the header provides an authoritative
-  // frame count. XMA1 packets lack a frame count field so split headers
-  // cannot be detected — if XMA1 encoders can produce them, those frames
-  // will still be silently lost.
   if (packet_info.current_frame_size_ == 0) {
     XELOGAPU(
         "XmaContext {}: Split frame header at packet {} boundary, "
@@ -613,6 +628,24 @@ void XmaContextNew::Decode(XMA_CONTEXT_DATA* data) {
       }
       loop_start_skip_pending_ = false;
     }
+
+    // Decode position start: skip the leading subframes the game asked for,
+    // then clear the count.
+    if (data->output_buffer_padding) {
+      const uint8_t skip = data->output_buffer_padding << data->is_stereo;
+      if (skip < current_frame_remaining_subframes_) {
+        XELOGAPU(
+            "XmaContext {}: Decode position - skipping {} leading subframes",
+            id(), skip);
+        current_frame_remaining_subframes_ -= skip;
+      }
+      data->output_buffer_padding = 0;
+    }
+  }
+
+  if (is_loop_end_frame) {
+    UpdateLoopStatus(data);
+    return;
   }
 
   // Compute where to go next.
@@ -674,19 +707,22 @@ void XmaContextNew::Decode(XMA_CONTEXT_DATA* data) {
 
 //  Frame & Packet searching methods
 
+bool XmaContextNew::HasLoopEnd(const XMA_CONTEXT_DATA* data) {
+  return data->loop_count > 0 && data->loop_end >= kBitsPerPacketHeader;
+}
+
 void XmaContextNew::UpdateLoopStatus(XMA_CONTEXT_DATA* data) {
-  if (data->loop_count == 0) {
+  if (!HasLoopEnd(data)) {
     return;
   }
 
   const uint32_t loop_start = std::max(kBitsPerPacketHeader, data->loop_start);
-  const uint32_t loop_end = std::max(kBitsPerPacketHeader, data->loop_end);
 
   XELOGAPU("XmaContext {}: Looped Data: {} < {} (Start: {}) Remaining: {}",
            id(), data->input_buffer_read_offset, data->loop_end,
            data->loop_start, data->loop_count);
 
-  if (data->input_buffer_read_offset != loop_end) {
+  if (data->input_buffer_read_offset != data->loop_end) {
     return;
   }
 
@@ -772,7 +808,15 @@ const uint32_t XmaContextNew::GetNextPacketReadOffset(
                next_packet_index, current_input_packet_count);
       return new_input_buffer_offset;
     }
-    next_packet_index++;
+
+    // No frame *starts* in this packet, it is entirely the continuation of
+    // a frame split across the packet boundary.  Follow this packet's own
+    // skip count to the next packet of the same sub-stream.
+    const uint8_t next_skip = xma::GetPacketSkipCount(next_packet);
+    if (next_skip == 0xFF) {
+      break;
+    }
+    next_packet_index += next_skip + 1;
   }
 
   return kBitsPerPacketHeader;
@@ -825,6 +869,17 @@ const kPacketInfo XmaContextNew::GetPacketInfo(uint8_t* packet,
 
   while (true) {
     if (stream.BitsRemaining() < kBitsPerFrameHeader) {
+      // This frame's 15-bit header runs into the next packet, so its size
+      // isn't readable yet. Count it anyway, or the caller takes the previous
+      // frame for the packet's last and skips straight past this one. Size 0
+      // sends it to the split-header path.
+      if (stream.BitsRemaining() > 0) {
+        if (stream.offset_bits() == frame_offset) {
+          packet_info.current_frame_ = packet_info.frame_count_;
+          packet_info.current_frame_size_ = 0;
+        }
+        packet_info.frame_count_++;
+      }
       break;
     }
 
@@ -895,8 +950,9 @@ int XmaContextNew::PrepareDecoder(int sample_rate, bool is_two_channel) {
 
   // Re-initialize the context with new sample rate and channels.
   uint32_t channels = is_two_channel ? 2 : 1;
-  if (av_context_->sample_rate != sample_rate ||
+  if (reset_decoder_ || av_context_->sample_rate != sample_rate ||
       av_context_->ch_layout.nb_channels != (int)channels) {
+    reset_decoder_ = false;
     XELOGAPU("XmaContext {}: Codec reinit: rate {} -> {}, channels {} -> {}",
              id(), av_context_->sample_rate, sample_rate,
              av_context_->ch_layout.nb_channels, channels);
@@ -909,7 +965,7 @@ int XmaContextNew::PrepareDecoder(int sample_rate, bool is_two_channel) {
     av_channel_layout_default(&av_context_->ch_layout, channels);
     av_context_->flags2 |= AV_CODEC_FLAG2_SKIP_MANUAL;
 
-    if (avcodec_open2(av_context_, av_codec_, NULL) < 0) {
+    if (avcodec_open2(av_context_, av_codec_, nullptr) < 0) {
       XELOGE("XmaContext: Failed to reopen FFmpeg context");
       return -1;
     }
@@ -971,9 +1027,13 @@ void XmaContextNew::StoreContextMerged(const XMA_CONTEXT_DATA& data,
     fresh.input_buffer_1_valid = 0;
   }
 
-  // DWORD 1: decoder conditionally clears output_buffer_valid
+  // DWORD 1: decoder conditionally clears output_buffer_valid, and clears the
+  // decode position's start subframe once it has skipped them
   if (initial_data.output_buffer_valid && !data.output_buffer_valid) {
     fresh.output_buffer_valid = 0;
+  }
+  if (initial_data.output_buffer_padding && !data.output_buffer_padding) {
+    fresh.output_buffer_padding = 0;
   }
 
   // DWORD 2: decoder owns input_buffer_read_offset, error_status
@@ -987,6 +1047,7 @@ void XmaContextNew::StoreContextMerged(const XMA_CONTEXT_DATA& data,
   fresh.output_buffer_read_offset = data.output_buffer_read_offset;
 
   fresh.Store(context_ptr);
+  last_stored_read_offset_ = fresh.input_buffer_read_offset;
 }
 
 }  // namespace apu

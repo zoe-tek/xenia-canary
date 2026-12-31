@@ -9,6 +9,8 @@
 
 #include "xenia/gpu/command_processor.h"
 
+#include <algorithm>
+
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
@@ -19,6 +21,7 @@
 #include "xenia/gpu/graphics_system.h"
 #include "xenia/gpu/packet_disassembler.h"
 #include "xenia/gpu/sampler_info.h"
+#include "xenia/gpu/shared_memory.h"
 #include "xenia/gpu/texture_info.h"
 #include "xenia/gpu/xenos_zpd_report.h"
 #include "xenia/kernel/kernel_state.h"
@@ -32,18 +35,18 @@ DEFINE_bool(
     "Only does anything in debug builds, if set will log every write to a gpu "
     "register done by a guest. Does not log writes that are done by the CP on "
     "its own, just ones the guest makes or instructs it to make.",
-    "GPU");
+    "Logging");
 
 DEFINE_bool(disassemble_pm4, false,
             "Only does anything in debug builds, if set will disassemble and "
             "log all PM4 packets sent to the CP.",
-            "GPU");
+            "Logging");
 
 DEFINE_bool(
     log_ringbuffer_kickoff_initiator_bts, false,
     "Only does anything in debug builds, if set will log the pseudo-stacktrace "
     "of the guest thread that wrote the new read position.",
-    "GPU");
+    "Logging");
 
 DEFINE_bool(clear_memory_page_state, false,
             "Refresh state of memory pages to enable gpu written data. (Use "
@@ -66,23 +69,69 @@ DEFINE_string(
     "         Most accurate, but may be somewhat less performant.",
     "GPU");
 
+DEFINE_bool(
+    occlusion_query_full_counters, false,
+    "Controls in-shader emulation of the ZFail, StencilFail and Total ZPD "
+    "counters to supplement both native and counter-based ZPass testing.\n"
+    "Most titles only use the ZPass counter, so this is off by default since "
+    "it's typically slow and rife with readback sync.\n"
+    "RTV/FBO approximates Total and ZFail, whereas ROV/FSI uses depth/stencil "
+    "tests in-shader to count everything like Xenos does.",
+    "GPU");
+
+DEFINE_bool(
+    occlusion_query_viz, false,
+    "Enables VIZ_QUERY (VIZ) visibility tests for draws with a VIZ token. "
+    "VIZ is the 360's version of conditional rendering / predication queries.\n"
+    "Titles mostly use it to combat overdraw, but it can also be used for "
+    "post-process effects like lens flares. When enabled, coarse occlusion "
+    "queries feed predicates which, when available, can skip draws that "
+    "aren't visible.\n"
+    "Since VIZ is primarily a GPU mechanism, most readback sync is avoided. "
+    "With that said, VIZ and standard occlusion queries can both cause a "
+    "noticeable penalty with ROV and FSI, especially when combined.",
+    "GPU");
+
 DEFINE_string(
     readback_resolve, "none",
     "Controls CPU readback of render-to-texture resolve results.\n"
     " fast: Read from previous frame (1 frame delay, no GPU stall, slight "
     "performance hit)\n"
-    " full: Wait for GPU to finish (accurate but slow, GPU-CPU sync stall)\n"
+    " full: Copy when the CPU first accesses the destination, waiting for "
+    "the GPU only then (accurate, no stall for resolves only the GPU uses, "
+    "one stall per sync point for destinations the CPU reads)\n"
     " none: Disable readback completely (some games render better without it)",
     "GPU");
 
 UPDATE_from_string(readback_resolve, 2025, 12, 4, 21, "fast");
 
+DEFINE_uint32(
+    readback_resolve_watch_fallback, 64,
+    "How many resolves to a destination the CPU has read are copied at the "
+    "next sync point before it's watched again (0 always watches).",
+    "GPU");
+
+DEFINE_bool(
+    readback_resolve_half_pixel_offset, false,
+    "When resolution scaling and readback resolve are enabled, resolve "
+    "downscaling keeps one supersample out of each scaled pixel block.\n"
+    "This selects the center of the block instead of the top-left corner, "
+    "which can be closer to where the GPU would have sampled the original "
+    "pixel, and can help with thin features and edge coverage.\n"
+    "Both choices give a real rendered value, but they can disagree where "
+    "geometry edges fall inside a pixel block.\n"
+    "This matters when the CPU reads the resolve as data instead of an image, "
+    "such as for gamma correction readbacks, occlusion checks, and GPU buffers "
+    "reused later in the frame.",
+    "GPU");
+
 DEFINE_bool(
     readback_memexport, false,
     "Read data written by memory export in shaders on the CPU. "
     "This may be needed in some games (but many only access exported data on "
-    "the GPU, and this flag isn't needed to handle such behavior), but causes "
-    "mid-frame synchronization, so it has a huge performance impact.",
+    "the GPU, and this flag isn't needed to handle such behavior). The GPU is "
+    "awaited at the guest's next sync point (fence, interrupt or swap) rather "
+    "than after every export draw, but each such wait is still costly.",
     "GPU");
 
 namespace xe {
@@ -201,7 +250,7 @@ void CommandProcessor::Shutdown() {
 
   worker_running_ = false;
   write_ptr_index_event_->Set();
-  worker_thread_->Wait(0, 0, 0, nullptr);
+  worker_thread_->Wait(0, kernel::X_KPROCESSOR_MODE::KernelMode, 0, nullptr);
   worker_thread_.reset();
 }
 
@@ -225,6 +274,14 @@ void CommandProcessor::RequestFrameTrace(
   }
   trace_state_ = TraceState::kSingleFrame;
   trace_frame_path_ = root_path;
+}
+
+void CommandProcessor::SetTraceFrameNumbers(
+    const std::filesystem::path& root_path,
+    std::vector<uint32_t> frame_numbers) {
+  assert_false(worker_running_);
+  trace_frame_path_ = root_path;
+  trace_frame_numbers_ = std::move(frame_numbers);
 }
 
 void CommandProcessor::BeginTracing(const std::filesystem::path& root_path) {
@@ -339,6 +396,11 @@ void CommandProcessor::WorkerThreadMain() {
           constexpr int wait_time_ms = 2;
           xe::threading::Wait(write_ptr_index_event_.get(), true,
                               std::chrono::milliseconds(wait_time_ms));
+          // Strict ZPD may still owe the guest a report it's spinning on with
+          // nothing left in the ring.
+          if (zpd_mode_ == ZPDMode::kStrict && zpd_awaited_report_count_) {
+            PrepareForWait();
+          }
         } else {
           xe::threading::MaybeYield();
         }
@@ -362,6 +424,7 @@ void CommandProcessor::WorkerThreadMain() {
     // Keep in mind that the gpu also updates the cpu-side copy if the write
     // pointer and read pointer would be equal
     if (read_ptr_writeback_ptr_) {
+      FlushReadbackIfPending();
       xe::store_and_swap<uint32_t>(
           memory_->TranslatePhysical(read_ptr_writeback_ptr_), read_ptr_index_);
     }
@@ -424,19 +487,47 @@ bool CommandProcessor::Restore(ByteStream* stream) {
 }
 
 bool CommandProcessor::SetupContext() {
+  ResetVIZState();
   ResetZPDState();
   return true;
 }
 
-void CommandProcessor::ShutdownContext() { ResetZPDState(); }
+void CommandProcessor::ShutdownContext() {
+  ResetVIZState();
+  ResetZPDState();
+}
 
 void CommandProcessor::InitializeRingBuffer(uint32_t ptr, uint32_t size_log2) {
   read_ptr_index_ = 0;
+  // A title launched after another one starts with a fresh ring buffer.
+  write_ptr_index_ = 0;
   primary_buffer_ptr_ = ptr;
   primary_buffer_size_ = uint32_t(1) << (size_log2 + 3);
 
   std::memset(kernel_state_->memory()->TranslatePhysical(primary_buffer_ptr_),
               0, primary_buffer_size_);
+}
+
+void CommandProcessor::ResetRingBuffer() {
+  auto reset = [this]() {
+    read_ptr_index_ = 0;
+    write_ptr_index_ = 0;
+    read_ptr_writeback_ptr_ = 0;
+    abort_ring_buffer_ = false;
+  };
+
+  if (paused_ || !worker_running_ || !worker_thread_) {
+    reset();
+    return;
+  }
+
+  abort_ring_buffer_ = true;
+  threading::Fence fence;
+  CallInThread([&reset, &fence]() {
+    reset();
+    fence.Signal();
+  });
+  fence.Wait();
 }
 
 void CommandProcessor::EnableReadPointerWriteBack(uint32_t ptr,
@@ -501,13 +592,7 @@ void CommandProcessor::LogRegisterSets(uint32_t base_register_index,
 #if XE_ENABLE_GPU_REG_WRITE_LOGGING == 1
   if (cvars::log_guest_driven_gpu_register_written_values &&
       logging::ShouldLog(LogLevel::Debug)) {
-    auto target = logging::internal::GetThreadBuffer();
-
-    auto target_ptr = target.first;
-
-    size_t total_size = 0;
-
-    size_t rem_size = target.second;
+    logging::LoggerBatch<LogLevel::Debug> logger{};
 
     for (uint32_t i = 0; i < n_values; ++i) {
       uint32_t register_index = base_register_index + i;
@@ -518,24 +603,235 @@ void CommandProcessor::LogRegisterSets(uint32_t base_register_index,
           RegisterFile::GetRegisterInfo(register_index);
 
       if (!reginfo) {
-        auto tmpres = fmt::format_to_n(target_ptr, rem_size,
-                                       "Unknown_Reg{:04X} <- {:08X}\n",
-                                       register_index, value);
-        target_ptr = tmpres.out;
-        rem_size -= tmpres.size;
-        total_size += tmpres.size;
-
+        logger("Unknown_Reg{:04X} <- {:08X}\n", register_index, value);
       } else {
-        auto tmpres = fmt::format_to_n(target_ptr, rem_size, "{} <- {:08X}\n",
-                                       reginfo->name, value);
-        rem_size -= tmpres.size;
-        target_ptr = tmpres.out;
-        total_size += tmpres.size;
+        logger("{} <- {:08X}\n", reginfo->name, value);
       }
     }
-    logging::internal::AppendLogLine(LogLevel::Debug, 'd', total_size);
+    logger.submit('d');
   }
 #endif
+}
+
+void CommandProcessor::FlushReadbackBeforeDraw(
+    const SharedMemory& shared_memory, bool is_draw) {
+  if (!IsReadbackPending()) {
+    return;
+  }
+
+  uint32_t index_address = 0, index_length = 0;
+
+  if (is_draw) {
+    const RegisterFile& regs = *register_file_;
+    auto draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
+
+    if (draw_initiator.source_select == xenos::SourceSelect::kDMA) {
+      index_address = regs[XE_GPU_REG_VGT_DMA_BASE];
+      index_length = draw_initiator.num_indices << 2;
+    }
+  }
+
+  auto needs_flush = [&](uint32_t address, uint32_t length) {
+    return !shared_memory.IsRangeValid(address, length) ||
+           (index_length && index_address < address + length &&
+            address < index_address + index_length);
+  };
+
+  for (const MemexportReadbackRange& range : memexport_readback_pending_) {
+    if (needs_flush(range.address, range.size)) {
+      FlushReadback();
+      return;
+    }
+  }
+
+  for (const ResolveReadback& resolve : resolve_readback_pending_) {
+    if (needs_flush(resolve.address, resolve.length)) {
+      FlushReadback();
+      return;
+    }
+  }
+}
+
+void CommandProcessor::AddResolveReadback(uint32_t address, uint32_t length,
+                                          uint64_t key, uint32_t buffer_index,
+                                          bool watch) {
+  if (watch) {
+    auto global_lock = global_critical_region::Acquire();
+    auto skip_it = resolve_read_watch_skips_.find(key);
+
+    if (skip_it != resolve_read_watch_skips_.end()) {
+      watch = false;
+
+      if (!--skip_it->second) {
+        resolve_read_watch_skips_.erase(skip_it);
+      }
+    }
+  }
+
+  for (ResolveReadback& resolve : resolve_readback_pending_) {
+    if (resolve.key == key) {
+      // The buffer has the later resolve's data by the time it's read.
+      resolve.buffer_index = buffer_index;
+      resolve.watch = watch;
+      return;
+    }
+  }
+
+  ResolveReadback& resolve = resolve_readback_pending_.emplace_back();
+  resolve.address = address;
+  resolve.length = length;
+  resolve.key = key;
+  resolve.buffer_index = buffer_index;
+  resolve.watch = watch;
+  resolve.submission = 0;
+}
+
+void CommandProcessor::WatchPendingResolveReadbacks(uint64_t submission) {
+  auto global_lock = global_critical_region::Acquire();
+
+  if (!resolve_read_watch_callback_handle_) {
+    resolve_read_watch_callback_handle_ =
+        memory_->RegisterPhysicalMemoryReadCallback(
+            ResolveReadWatchCallbackThunk, this);
+  }
+
+  for (ResolveReadback& resolve : resolve_readback_pending_) {
+    if (!resolve.watch) {
+      continue;
+    }
+
+    std::erase_if(resolve_readback_watched_,
+                  [&resolve](const ResolveReadback& watched) {
+                    return watched.key == resolve.key;
+                  });
+    resolve.submission = submission;
+    resolve_readback_watched_.push_back(resolve);
+    memory_->EnablePhysicalMemoryAccessCallbacks(resolve.address,
+                                                 resolve.length, false, true);
+  }
+
+  std::erase_if(resolve_readback_pending_,
+                [](const ResolveReadback& resolve) { return resolve.watch; });
+}
+
+std::pair<uint32_t, uint32_t> CommandProcessor::DeliverWatchedResolves(
+    uint32_t address, uint32_t length, bool accessed) {
+  size_t watched_count = resolve_readback_watched_.size();
+
+  if (!watched_count || !length) {
+    return {0, 0};
+  }
+
+  // Grow the range so overlapping resolves are copied in order.
+  uint64_t range_start = address;
+  uint64_t range_end = uint64_t(address) + length;
+  std::vector<bool> selected(watched_count, false);
+  bool any_selected = false;
+
+  for (bool grown = true; grown;) {
+    grown = false;
+
+    for (size_t i = 0; i < watched_count; ++i) {
+      const ResolveReadback& resolve = resolve_readback_watched_[i];
+      uint64_t resolve_end = uint64_t(resolve.address) + resolve.length;
+
+      if (selected[i] || resolve.address >= range_end ||
+          resolve_end <= range_start) {
+        continue;
+      }
+
+      selected[i] = true;
+      any_selected = true;
+      range_start = std::min(range_start, uint64_t(resolve.address));
+      range_end = std::max(range_end, resolve_end);
+      grown = true;
+    }
+  }
+
+  if (!any_selected) {
+    return {0, 0};
+  }
+
+  VirtualHeap* physical_heap = memory_->GetPhysicalHeap();
+
+  for (size_t i = 0; i < watched_count; ++i) {
+    if (!selected[i]) {
+      continue;
+    }
+
+    const ResolveReadback& resolve = resolve_readback_watched_[i];
+    // Skip memory released or made read-only since.
+    HeapAllocationInfo alloc_info;
+
+    if (!physical_heap ||
+        !physical_heap->QueryRegionInfo(resolve.address, &alloc_info) ||
+        !(alloc_info.state & kMemoryAllocationCommit) ||
+        !(alloc_info.protect & kMemoryProtectWrite)) {
+      continue;
+    }
+
+    CopyWatchedResolveToGuest(resolve);
+
+    if (accessed && cvars::readback_resolve_watch_fallback) {
+      if (resolve_read_watch_skips_.size() >= 1024) {
+        resolve_read_watch_skips_.clear();
+      }
+
+      resolve_read_watch_skips_[resolve.key] =
+          cvars::readback_resolve_watch_fallback;
+    }
+  }
+
+  size_t kept = 0;
+
+  for (size_t i = 0; i < watched_count; ++i) {
+    if (!selected[i]) {
+      resolve_readback_watched_[kept++] = resolve_readback_watched_[i];
+    }
+  }
+
+  resolve_readback_watched_.resize(kept);
+  uint32_t delivered_start = uint32_t(range_start);
+  uint32_t delivered_length = uint32_t(range_end - range_start);
+  memory_->UnwatchPhysicalMemoryReads(delivered_start, delivered_length);
+  return {delivered_start, delivered_length};
+}
+
+std::pair<uint32_t, uint32_t> CommandProcessor::ResolveReadWatchCallbackThunk(
+    void* context, uint32_t physical_address_start, uint32_t length) {
+  return reinterpret_cast<CommandProcessor*>(context)->DeliverWatchedResolves(
+      physical_address_start, length, true);
+}
+
+void CommandProcessor::ShutdownResolveReadWatch() {
+  auto global_lock = global_critical_region::Acquire();
+
+  if (resolve_read_watch_callback_handle_) {
+    memory_->UnregisterPhysicalMemoryReadCallback(
+        resolve_read_watch_callback_handle_);
+    resolve_read_watch_callback_handle_ = nullptr;
+  }
+
+  resolve_readback_watched_.clear();
+  resolve_read_watch_skips_.clear();
+}
+
+uint32_t CommandProcessor::AddMemexportReadbackRange(uint32_t address,
+                                                     uint32_t size) {
+  for (const MemexportReadbackRange& range : memexport_readback_pending_) {
+    if (address >= range.address &&
+        address + size <= range.address + range.size) {
+      // The snapshot predates this draw, so the diff covers it too.
+      return UINT32_MAX;
+    }
+  }
+
+  MemexportReadbackRange& range = memexport_readback_pending_.emplace_back();
+  range.address = address;
+  range.size = size;
+  range.snapshot_offset = memexport_readback_pending_size_;
+  memexport_readback_pending_size_ += size;
+  return range.snapshot_offset;
 }
 
 void CommandProcessor::HandleSpecialRegisterWrite(uint32_t index,
@@ -546,6 +842,7 @@ void CommandProcessor::HandleSpecialRegisterWrite(uint32_t index,
     uint32_t scratch_reg = index - XE_GPU_REG_SCRATCH_REG0;
     if ((1 << scratch_reg) & regs.values[XE_GPU_REG_SCRATCH_UMSK]) {
       // Enabled - write to address.
+      FlushReadbackIfPending();
       uint32_t scratch_addr = regs.values[XE_GPU_REG_SCRATCH_ADDR];
       uint32_t mem_addr = scratch_addr + (scratch_reg * 4);
       xe::store_and_swap<uint32_t>(memory_->TranslatePhysical(mem_addr), value);
@@ -839,14 +1136,12 @@ void CommandProcessor::MakeCoherent() {
 
 void CommandProcessor::PrepareForWait() {
   trace_writer_.Flush();
-  // Only refresh completion if there is a strict ZPD retire pending so
-  // PumpPendingRetire sees the latest progress without adding extra overhead.
-  if (zpd_pending_retire_handle_ != kInvalidReportHandle) {
+  if (zpd_mode_ == ZPDMode::kStrict && zpd_awaited_report_count_) {
+    PrepareZPDForWait();
+  }
+  if (viz_pending_resolves_) {
     PollCompletedSubmission();
   }
-  // Give strict ZPD a chance to retire a pending report before the guest's
-  // loop polls again.
-  PumpPendingRetire();
 }
 
 void CommandProcessor::ReturnFromWait() {}
@@ -863,558 +1158,466 @@ void CommandProcessor::InitializeTrace() {
                                gamma_ramp_pwl_rgb(), gamma_ramp_rw_component_);
 }
 
-CommandProcessor::PendingZPDSlot CommandProcessor::GetPendingZPDSlot(
-    uint32_t slot_base, uint32_t end_record) const {
-  PendingZPDSlot pending_slot;
-
-  for (const auto& report_pair : logical_zpd_reports_) {
-    const ZPDReport& report = report_pair.second;
-    if (!report.ended || report.pending_segments == 0 ||
-        report.slot_base != slot_base) {
-      continue;
-    }
-
-    // Wait on the oldest unresolved report for this slot first.
-    if (pending_slot.report_handle == kInvalidReportHandle ||
-        report_pair.first < pending_slot.report_handle) {
-      pending_slot.report_handle = report_pair.first;
-    }
-
-    // Slot reuse needs to be handled carefully in fast mode. Keep the biggest
-    // cached delta, not the newest one. A stale zero is a lot more dangerous
-    // than a stale nonzero.
-    if (report.has_cached_delta) {
-      if (!pending_slot.has_cached_delta ||
-          report.cached_delta > pending_slot.cached_delta) {
-        pending_slot.cached_delta = report.cached_delta;
-      }
-      pending_slot.has_cached_delta = true;
-    }
-
-    if (report.end_record) {
-      auto report_cache_it =
-          fast_zpd_report_cached_values_.find(report.end_record);
-      if (report_cache_it != fast_zpd_report_cached_values_.end()) {
-        if (!pending_slot.has_cached_delta ||
-            report_cache_it->second > pending_slot.cached_delta) {
-          pending_slot.cached_delta = report_cache_it->second;
-        }
-        pending_slot.has_cached_delta = true;
-      }
-    }
-  }
-
-  auto end_record_cache_it = fast_zpd_report_cached_values_.find(end_record);
-  if (end_record_cache_it != fast_zpd_report_cached_values_.end()) {
-    if (!pending_slot.has_cached_delta ||
-        end_record_cache_it->second > pending_slot.cached_delta) {
-      pending_slot.cached_delta = end_record_cache_it->second;
-    }
-    pending_slot.has_cached_delta = true;
-  }
-
-  return pending_slot;
-}
-
-bool CommandProcessor::BeginZPDReport(uint32_t report_address) {
-  if (GetZPDMode() == ZPDMode::kFake) {
-    return false;
-  }
-
-  // Track any delta to carry forward if the same slot is immediately reused.
-  uint32_t carried_cached_delta = 0;
-  bool has_carried_cached_delta = false;
-  uint32_t carried_from_slot_base = 0;
-
-  if (zpd_active_segment_.logical_active) {
-    // New BEGIN while a prior report is open. Hardware has one register for
-    // the query address, so a new BEGIN implicitly ends the prior one.
-    if (zpd_active_segment_.end_record) {
-      EndZPDReport(zpd_active_segment_.end_record, true);
-    } else {
-      carried_from_slot_base = zpd_active_segment_.slot_base;
-
-      auto dying_report =
-          logical_zpd_reports_.find(zpd_active_segment_.report_handle);
-      if (dying_report != logical_zpd_reports_.end() &&
-          dying_report->second.has_cached_delta) {
-        carried_cached_delta = dying_report->second.cached_delta;
-        has_carried_cached_delta = true;
-      }
-
-      if (zpd_active_segment_.segment_active) {
-        // Deactivate the segment before DiscardZPDQuery so that
-        // EndSubmission -> CloseQuerySegment does not re-enter and
-        // issue a second EndQuery on the same slot.
-        zpd_active_segment_.segment_active = false;
-        DiscardZPDQuery();
-      }
-      logical_zpd_reports_.erase(zpd_active_segment_.report_handle);
-      zpd_active_segment_ = {};
-    }
-  }
-
-  uint32_t slot_base = XenosZPDReport::GetSlotBase(report_address);
-  uint32_t begin_record = XenosZPDReport::GetBeginRecordBase(slot_base);
-  uint32_t end_record = XenosZPDReport::GetEndRecordBase(slot_base);
-  if (!slot_base) {
-    return false;
-  }
-
-  // Resolve same slot hazards before invalidating pending writes from the prior
-  // lifetime. For finished strict queries with unpolled completion, refresh now
-  // and drain, avoiding unnecessary AwaitQueryResolve blocking.
-  if (GetZPDMode() == ZPDMode::kStrict) {
-    PollCompletedSubmission();
-  } else {
-    PumpQueryResolves();
-  }
-
-  PendingZPDSlot pending_slot = GetPendingZPDSlot(slot_base, end_record);
-
-  if (pending_slot.report_handle != kInvalidReportHandle) {
-    if (GetZPDMode() == ZPDMode::kFast || GetZPDMode() == ZPDMode::kFastAlt) {
-      if (pending_slot.has_cached_delta) {
-        carried_cached_delta = pending_slot.cached_delta;
-        has_carried_cached_delta = true;
-        carried_from_slot_base = slot_base;
-      }
-    } else {
-      while (pending_slot.report_handle != kInvalidReportHandle) {
-        auto report_it = logical_zpd_reports_.find(pending_slot.report_handle);
-        if (report_it == logical_zpd_reports_.end()) {
-          break;
-        }
-
-        uint64_t wait_for_submission =
-            report_it->second.last_segment_end_submission;
-
-        bool wait_succeeded =
-            AwaitQueryResolve(pending_slot.report_handle, wait_for_submission);
-
-        if (!wait_succeeded) {
-          if (pending_slot.cached_delta != 0) {
-            carried_cached_delta = pending_slot.cached_delta;
-            carried_from_slot_base = slot_base;
-          }
-          break;
-        }
-
-        PumpQueryResolves();
-
-        pending_slot = GetPendingZPDSlot(slot_base, end_record);
-      }
-    }
-  }
-
-  // Bump slot sequence - invalidates pending writes from prior lifetime.
-  uint64_t slot_sequence_id = ++zpd_slot_sequences_[slot_base];
-
-  // By default, BEGIN drops the cached value so an orphaned END doesn't replay
-  // something from a prior lifetime. The alternate fast path keeps it around
-  // long enough for an async zero to help the next unresolved write.
-  if (GetZPDMode() != ZPDMode::kFastAlt) {
-    auto cache_it = fast_zpd_report_cached_values_.find(end_record);
-    if (cache_it != fast_zpd_report_cached_values_.end() &&
-        cache_it->second == 0) {
-      fast_zpd_report_cached_values_.erase(cache_it);
-    }
-  }
-
-  ReportHandle report_handle = zpd_next_report_handle_++;
-  if (report_handle == kInvalidReportHandle) {
-    report_handle = zpd_next_report_handle_++;
-  }
-
-  ZPDReport& logical = logical_zpd_reports_[report_handle];
-  logical.slot_base = slot_base;
-  logical.slot_sequence_id = slot_sequence_id;
-  logical.begin_record = begin_record;
-  logical.end_record = end_record;
-  logical.begin_value = zpd_slot_values_[slot_base];
-  logical.accumulated_samples = 0;
-  logical.first_segment_end_submission = 0;
-  logical.last_segment_end_submission = 0;
-  logical.pending_segments = 0;
-  logical.cached_delta = 0;
-  logical.has_cached_delta = false;
-  logical.ended = false;
-
-  if (slot_base == carried_from_slot_base && has_carried_cached_delta) {
-    logical.cached_delta = carried_cached_delta;
-    logical.has_cached_delta = true;
-  }
-
-  zpd_active_segment_.report_handle = report_handle;
-  zpd_active_segment_.slot_base = slot_base;
-  zpd_active_segment_.begin_record = begin_record;
-  zpd_active_segment_.end_record = end_record;
-  zpd_active_segment_.segment_active = false;
-  // Opens lazily. OpenQuerySegment will open it at the next valid opportunity.
-  zpd_active_segment_.segment_pending_begin = true;
-  zpd_active_segment_.logical_active = true;
-
-  OpenQuerySegment(true);
-  return true;
-}
-
-// Guest END closes the logical lifetime, but the final value may still depend
-// on in flight query segments.
-bool CommandProcessor::EndZPDReport(uint32_t report_address,
-                                    bool guest_forced_end) {
-  if (GetZPDMode() == ZPDMode::kFake) {
-    return false;
-  }
-
-  CommandProcessor::ReportHandle report_handle =
-      zpd_active_segment_.report_handle;
-  uint32_t stored_end_record = zpd_active_segment_.end_record;
-  uint32_t report_record_base = XenosZPDReport::GetRecordBase(report_address);
-  if (!report_record_base) {
-    report_record_base = stored_end_record;
-  }
-
-  if (zpd_active_segment_.segment_active) {
+void CommandProcessor::BeginVIZQuery(uint32_t id) {
+  if (active_segment_.viz.generation != kInvalidVIZGeneration) {
     CloseQuerySegment();
+    active_segment_.viz = {};
   }
 
-  zpd_active_segment_.segment_pending_begin = false;
+  VIZQuery& query = viz_queries_[id];
 
-  if (!report_record_base) {
-    logical_zpd_reports_.erase(report_handle);
-    zpd_active_segment_ = {};
-    return false;
-  }
-
-  bool resolved_immediately = false;
-  uint32_t begin_record = 0;
-  uint32_t begin_value = 0;
-  uint32_t final_value = 0;
-  uint32_t cached_delta = 0;
-  bool has_cached_delta = false;
-
-  auto it = logical_zpd_reports_.find(report_handle);
-  if (it == logical_zpd_reports_.end()) {
-    zpd_active_segment_ = {};
-    return false;
-  }
-
-  ZPDReport& logical = it->second;
-  logical.ended = true;
-  logical.end_record = report_record_base;
-  begin_record = logical.begin_record;
-  begin_value = logical.begin_value;
-
-  if (logical.pending_segments == 0) {
-    resolved_immediately = true;
-    final_value = NormalizeSampleCount(logical.accumulated_samples);
-
-    cached_delta = final_value;
-    has_cached_delta = true;
-    logical.cached_delta = cached_delta;
-    logical.has_cached_delta = true;
-    if (fast_zpd_report_cached_values_.size() >= kFastZPDCacheMaxEntries &&
-        !fast_zpd_report_cached_values_.count(report_record_base)) {
-      fast_zpd_report_cached_values_.clear();
-    }
-    fast_zpd_report_cached_values_[report_record_base] = cached_delta;
-    final_value = cached_delta;
-  } else {
-    if (logical.has_cached_delta) {
-      cached_delta = logical.cached_delta;
-      has_cached_delta = true;
-    }
-    auto cache_it = fast_zpd_report_cached_values_.find(report_record_base);
-    if (cache_it != fast_zpd_report_cached_values_.end()) {
-      cached_delta = cache_it->second;
-      has_cached_delta = true;
-    }
-  }
-
-  if (resolved_immediately) {
-    CommitZPDReport(logical, final_value);
-    logical_zpd_reports_.erase(it);
-  }
-
-  bool has_cross_slot_end =
-      stored_end_record && stored_end_record != report_record_base;
-  if (has_cross_slot_end) {
-    // The guest ended a different ZPD record than the one opened by BEGIN.
-    // Preserve the prior running slot value in the stored END record before
-    // writing the actual END selected by the packet.
-    WriteZPDReport(0, stored_end_record, 0, begin_value, false);
-  }
-
-  if (GetZPDMode() == ZPDMode::kFast || GetZPDMode() == ZPDMode::kFastAlt) {
-    bool write_begin = begin_record && report_record_base &&
-                       begin_record != report_record_base;
-    // Unknown still means visible in fast mode. Reusing cached zeroes can help
-    // flares stop shining through walls (545107FC, 454108D4, 4D5307D2), but it
-    // also tends to break occlusion culling (4D5308AB, 4D530805), so only do it
-    // in the alternate fast path.
-    uint32_t speculative = cached_delta;
-    if (!resolved_immediately) {
-      speculative = 1;
-      if (has_cached_delta &&
-          (cached_delta != 0 || GetZPDMode() == ZPDMode::kFastAlt)) {
-        speculative = cached_delta;
-      }
-    }
-    WriteZPDReport(begin_record, report_record_base, begin_value, speculative,
-                   write_begin);
-  } else if (!resolved_immediately) {
-    PumpQueryResolves();
-
-    // Recheck after the drain. The report may have resolved synchronously if
-    // all segments were already complete by the time we got here.
-    if (!logical_zpd_reports_.count(report_handle)) {
-      // OnZPDQueryResolved already committed and erased the report; nothing
-      // left to defer.
-    } else if (zpd_pending_retire_handle_ != report_handle) {
-      zpd_pending_retire_handle_ = report_handle;
-      zpd_pending_retire_stalls_ = 0;
-      zpd_pending_retire_start_ms_ = Clock::QueryHostUptimeMillis();
-    }
-  }
-
-  zpd_active_segment_ = {};
-  return true;
+  const uint64_t generation = query.generation + 1;
+  query = {};
+  query.generation = generation;
+  query.resolved = false;
+  query.active = true;
 }
 
-void CommandProcessor::OpenQuerySegment(bool can_close_submission) {
-  if (GetZPDMode() == ZPDMode::kFake || zpd_force_fake_fallback_ ||
-      !zpd_active_segment_.logical_active ||
-      !zpd_active_segment_.segment_pending_begin || !CanOpenZPDQuery()) {
+void CommandProcessor::EndVIZQuery(uint32_t id) {
+  VIZQuery& query = viz_queries_[id];
+
+  if (active_segment_.viz.id == id &&
+      active_segment_.viz.generation == query.generation) {
+    CloseQuerySegment();
+    active_segment_.viz = {};
+  }
+  query.active = false;
+
+  if (query.resolved) {
     return;
   }
 
-  EnsureZPDQueryResources();
+  if (!query.surveyed) {
+    // No survey draw ever reached the backend, a real not-visible.
+    query.resolved = true;
+    query.visible = false;
+  } else if (query.fallback || !query.pending_segments) {
+    // Fallbacks are visible, no matter what pending segments say.
+    query.resolved = true;
+    query.visible = query.fallback || query.accumulated_visible;
+  }
+}
 
-  // Resource setup failed. Drop the logical report and fall back to fake mode.
-  if (!IsZPDQueryPoolReady()) {
-    zpd_force_fake_fallback_ = true;
-    logical_zpd_reports_.erase(zpd_active_segment_.report_handle);
-    zpd_active_segment_ = {};
+void CommandProcessor::OnVIZSurveyDraw(bool measured) {
+  const reg::PA_SC_VIZ_QUERY viz_query =
+      register_file_->Get<reg::PA_SC_VIZ_QUERY>();
+  if (!viz_query.viz_query_ena) {
+    return;
+  }
+  VIZQuery& query = viz_queries_[viz_query.viz_query_id];
+  if (!query.active) {
+    return;
+  }
+  query.surveyed = true;
+  if (measured && active_segment_.segment_active &&
+      active_segment_.viz.id == viz_query.viz_query_id &&
+      active_segment_.viz.generation == query.generation) {
+    return;
+  }
+  query.fallback = true;
+}
+
+void CommandProcessor::OnVIZQueryResolved(uint32_t id, uint64_t generation,
+                                          bool visible) {
+  if (viz_pending_resolves_) {
+    --viz_pending_resolves_;
+  }
+
+  VIZQuery& query = viz_queries_[id];
+  if (query.generation != generation) {
+    return;
+  }
+
+  if (query.pending_segments) {
+    --query.pending_segments;
+  }
+
+  query.accumulated_visible |= visible;
+  // Retire the answer once the query is closed and all segments have resolved.
+  if (!query.resolved && !query.active && !query.pending_segments) {
+    query.resolved = true;
+    query.visible = query.fallback || query.accumulated_visible;
+  }
+}
+
+bool CommandProcessor::PrepareVIZDraw(uint32_t token) {
+  viz_draw_predicate_ = {};
+  if (!(token & 0x100)) {
+    return true;
+  }
+
+  const uint32_t id = token & 0x3F;
+  VIZQuery& query = viz_queries_[id];
+
+  if (!query.resolved) {
+    // Pick up resolves that already completed.
+    PumpQueryResolves();
+  }
+
+  if (!query.resolved && query.pending_segments) {
+    // The predicate stands in for the answer only while it covers the whole
+    // query, so not after a fallback or with a segment still open on the ID.
+    if (query.predicate_armed && !query.fallback &&
+        !(active_segment_.viz.generation != kInvalidVIZGeneration &&
+          active_segment_.viz.id == id)) {
+      viz_draw_predicate_.id = id;
+      viz_draw_predicate_.generation = query.generation;
+      // Don't wait on an open query.
+    } else if (!query.active) {
+      // Segments resolve in submission order, so the newest is the answer.
+      AwaitVIZQueryResolve(query.last_segment_end_submission);
+    }
+  }
+
+  const bool draw = viz_draw_predicate_.generation != kInvalidVIZGeneration ||
+                    !query.resolved || query.visible;
+  if (draw && viz_draw_predicate_.generation == kInvalidVIZGeneration) {
+    return true;
+  }
+
+  // Only culled or predicated draws pay for the memexport and copy checks.
+  // Any unanalyzed memexport shader might export.
+  const bool memexport_used_vertex =
+      active_vertex_shader_ && (!active_vertex_shader_->is_ucode_analyzed() ||
+                                active_vertex_shader_->memexport_eM_written());
+  const bool memexport_used_pixel =
+      active_pixel_shader_ && (!active_pixel_shader_->is_ucode_analyzed() ||
+                               active_pixel_shader_->memexport_eM_written());
+  if (!memexport_used_vertex && !memexport_used_pixel &&
+      register_file_->Get<reg::RB_MODECONTROL>().edram_mode !=
+          xenos::EdramMode::kCopy) {
+    return draw;
+  }
+
+  viz_draw_predicate_ = {};
+  return true;
+}
+
+// Only called by EVENT_WRITE_ZPD. This closes the report's segment since the
+// last event and queues its counter snapshot.
+void CommandProcessor::QueueZPDReport(uint32_t report_address) {
+  if (active_segment_.report) {
+    CloseQuerySegment();
+  }
+
+  ZPDReport& report = zpd_current_report_;
+  report.address = report_address;
+  if (zpd_mode_ == ZPDMode::kStrict) {
+    // See EVENT_WRITE_ZPD for additional information on the pending sentinel.
+    const uint32_t kPendingSentinel = xe::byte_swap(0xFFFFFEEDu);
+    const auto* guest =
+        memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(
+            report_address);
+    report.awaited = guest->ZPass_A == kPendingSentinel ||
+                     guest->ZFail_A == kPendingSentinel;
+  } else {
+    // Fast modes write a guess now and correct it when the real delta lands.
+    // Unknown still means visible. Replaying the last real delta for the same
+    // report is usually a better guess than one fake sample. fast-alt is the
+    // same as fast, but can replay zeroes, which often improves correctness
+    // (545107FC, 454108D4, 4D5307D2), but stale zeroes tend to break occlusion
+    // culling tests, resulting in popping primitives (4D5308AB, 4D530805).
+    auto cache_it = fast_zpd_report_cached_deltas_.find(report_address);
+    if (cache_it != fast_zpd_report_cached_deltas_.end() &&
+        (cache_it->second.z_pass || zpd_mode_ == ZPDMode::kFastAlt)) {
+      report.speculative_delta = cache_it->second;
+    } else {
+      report.speculative_delta = XenosZPDReport::FromNativeQuery(1);
+    }
+    zpd_speculative_sample_counter_ += report.speculative_delta;
+    report.speculative_value = zpd_speculative_sample_counter_;
+    report.speculative = true;
+    WriteZPDReport(report_address, report.speculative_value);
+  }
+  zpd_awaited_report_count_ += report.awaited;
+  zpd_reports_.push_back(report);
+
+  // The next report's segment opens at its first draw.
+  // Report runs without draws between them never use any pool slots.
+  zpd_current_report_ = {};
+  zpd_current_report_.handle = zpd_next_report_handle_++;
+  active_segment_.segment_pending_begin = true;
+}
+
+void CommandProcessor::OpenQuerySegment(bool can_close_submission) {
+  ActiveQuerySegment& segment = active_segment_;
+  if (segment.segment_active || query_segment_opening_ || !CanOpenQuery()) {
+    return;
+  }
+  const bool report = zpd_current_report_.handle != kInvalidReportHandle &&
+                      segment.segment_pending_begin && !segment.survey;
+  const bool viz = segment.viz.generation != kInvalidVIZGeneration;
+  if (!report && !viz) {
+    return;
+  }
+
+  EnsureQueryResources();
+  if (!IsQueryPoolReady()) {
+    if (viz) {
+      viz_queries_[segment.viz.id].fallback = true;
+    }
+    if (report) {
+      // Fall back to fake results for the rest of the session.
+      zpd_force_fake_fallback_ = true;
+      zpd_current_report_ = {};
+      segment = {};
+    } else {
+      segment.viz = {};
+    }
     return;
   }
 
   // Frees any slots from completed submissions before asking for new ones.
   PumpQueryResolves();
 
-  QueryOpenResult open_result =
-      OpenZPDQuery(zpd_active_segment_.report_handle, can_close_submission);
-  switch (open_result) {
-    case QueryOpenResult::kOpened:
-      break;
-    case QueryOpenResult::kDeferred:
-      return;
-    case QueryOpenResult::kPoolExhausted: {
-      if (GetZPDMode() == ZPDMode::kFast || GetZPDMode() == ZPDMode::kFastAlt) {
-        // Fast mode favors forward progress over accuracy. Keep a minimal
-        // accumulated value instead of waiting for a slot to become available.
-        auto it = logical_zpd_reports_.find(zpd_active_segment_.report_handle);
-        if (it != logical_zpd_reports_.end()) {
-          it->second.accumulated_samples =
-              std::max<uint64_t>(it->second.accumulated_samples, uint64_t{1});
-        }
-        zpd_active_segment_.segment_pending_begin = false;
-        return;
-      }
-      return;
+  segment.report = report;
+  query_segment_opening_ = true;
+  QueryOpenResult result = OpenQuery(can_close_submission);
+  query_segment_opening_ = false;
+  if (result == QueryOpenResult::kPoolExhausted &&
+      zpd_mode_ != ZPDMode::kStrict) {
+    // Fast modes favor forward progress over accuracy. Report at least one
+    // passing sample instead of waiting for a slot to become available.
+    if (report) {
+      zpd_current_report_.delta.z_pass =
+          std::max<uint64_t>(zpd_current_report_.delta.z_pass, 1);
+      segment.segment_pending_begin = false;
     }
-    case QueryOpenResult::kFailed:
-    default:
-      return;
+    if (viz) {
+      viz_queries_[segment.viz.id].fallback = true;
+    }
+    segment.report = false;
+    segment.viz = {};
+    return;
   }
-
-  zpd_active_segment_.segment_active = true;
-  zpd_active_segment_.segment_pending_begin = false;
+  if (result != QueryOpenResult::kOpened) {
+    segment.report = false;
+    // A deferred segment opens at the next opportunity with these consumers.
+    if (result != QueryOpenResult::kDeferred && viz) {
+      viz_queries_[segment.viz.id].fallback = true;
+      segment.viz = {};
+    }
+    return;
+  }
+  segment.segment_active = true;
+  if (report) {
+    segment.segment_pending_begin = false;
+  }
 }
 
-// Closes the active host segment without ending the logical report.
+// Closes the active host segment without ending the report.
 // BeginQuery/EndQuery can't cross D3D12 command list or Vulkan render pass
 // boundaries. The result accumulates across all pieces.
 void CommandProcessor::CloseQuerySegment() {
-  if (GetZPDMode() == ZPDMode::kFake || !zpd_active_segment_.segment_active) {
+  ActiveQuerySegment& segment = active_segment_;
+  if (!segment.segment_active) {
     return;
   }
-
   uint64_t submission = 0;
-  if (!CloseZPDQuery(zpd_active_segment_.report_handle, submission)) {
-    zpd_active_segment_.segment_active = false;
-    zpd_active_segment_.segment_pending_begin =
-        zpd_active_segment_.logical_active;
+  const bool closed = CloseQuery(
+      segment.report ? zpd_current_report_.handle : kInvalidReportHandle,
+      segment.viz, submission);
+  if (segment.report && closed) {
+    zpd_current_report_.pending_segments++;
+    zpd_current_report_.last_segment_end_submission = submission;
+  }
+  if (segment.viz.generation != kInvalidVIZGeneration) {
+    VIZQuery& query = viz_queries_[segment.viz.id];
+    if (closed) {
+      ++query.pending_segments;
+      query.last_segment_end_submission = submission;
+      ++viz_pending_resolves_;
+    } else {
+      // The segment is lost but its draws ran, so the query stays visible.
+      query.fallback = true;
+    }
+  }
+  // The report resumes at the next opportunity if this segment counted for
+  // it, or if it was still waiting for one around a survey.
+  const bool pending_begin = segment.report || segment.segment_pending_begin;
+  segment = {};
+  segment.segment_pending_begin = pending_begin;
+}
+
+void CommandProcessor::UpdateQuerySegment(uint32_t scale_area, bool count_total,
+                                          bool survey) {
+  ActiveQuerySegment& segment = active_segment_;
+  const reg::PA_SC_VIZ_QUERY viz_query =
+      register_file_->Get<reg::PA_SC_VIZ_QUERY>();
+  const VIZQuery& viz_active = viz_queries_[viz_query.viz_query_id];
+  const bool viz = cvars::occlusion_query_viz && viz_query.viz_query_ena &&
+                   viz_active.active;
+  // Surveys are killed after hi-Z on hardware, so no report counts them.
+  const bool report = !survey && segment.report_measuring();
+  if (!segment.report && !report && !viz) {
     return;
   }
+  count_total &= report;
 
-  auto it = logical_zpd_reports_.find(zpd_active_segment_.report_handle);
-  if (it != logical_zpd_reports_.end()) {
-    // Lets PumpPendingRetire drain early segments without blocking on the
-    // final segment's submission.
-    if (it->second.pending_segments == 0) {
-      it->second.first_segment_end_submission = submission;
-    }
-    it->second.pending_segments++;
-    it->second.last_segment_end_submission = submission;
+  // Close the segment and start a fresh one for this draw when the draw scale
+  // or hybrid Total counting changed in the middle of a report, when a report
+  // would share a segment with surveys, or when a new ID would inherit earlier
+  // draws. Later draws without the ID only err towards visible.
+  if (segment.segment_active &&
+      ((segment.report &&
+        ((segment.scale_area && segment.scale_area != scale_area) ||
+         segment.count_total != count_total)) ||
+       segment.report != report ||
+       (viz && !(segment.viz.id == viz_query.viz_query_id &&
+                 segment.viz.generation == viz_active.generation)))) {
+    CloseQuerySegment();
   }
 
-  zpd_active_segment_.segment_active = false;
+  segment.scale_area = scale_area;
+  segment.count_total = count_total;
 
-  zpd_active_segment_.segment_pending_begin =
-      zpd_active_segment_.logical_active;
+  if (segment.segment_active) {
+    return;
+  }
+  segment.survey = survey;
+  segment.viz = {};
+  if (viz) {
+    segment.viz.id = viz_query.viz_query_id;
+    segment.viz.generation = viz_active.generation;
+  }
+  OpenQuerySegment(false);
 }
 
 void CommandProcessor::OnZPDQueryResolved(ReportHandle report_handle,
-                                          uint64_t raw_samples) {
-  auto it = logical_zpd_reports_.find(report_handle);
-  if (it == logical_zpd_reports_.end()) {
+                                          const XenosZPDReport& raw_counts,
+                                          uint32_t scale_area) {
+  ZPDReport* report = FindZPDReport(report_handle);
+  if (!report) {
+    return;
+  }
+  assert_true(report->pending_segments);
+  --report->pending_segments;
+  report->delta += raw_counts.Normalized(scale_area);
+}
+
+CommandProcessor::ZPDReport* CommandProcessor::FindZPDReport(
+    ReportHandle report_handle) {
+  if (report_handle == kInvalidReportHandle) {
+    return nullptr;
+  }
+  if (zpd_current_report_.handle == report_handle) {
+    return &zpd_current_report_;
+  }
+  if (!zpd_reports_.empty() && report_handle >= zpd_reports_.front().handle) {
+    size_t index = size_t(report_handle - zpd_reports_.front().handle);
+    if (index < zpd_reports_.size()) {
+      assert_true(zpd_reports_[index].handle == report_handle);
+      return &zpd_reports_[index];
+    }
+  }
+  return nullptr;
+}
+
+void CommandProcessor::PrepareZPDForWait() {
+  ReportHandle awaited_handle = kInvalidReportHandle;
+  for (const ZPDReport& report : zpd_reports_) {
+    if (report.awaited) {
+      awaited_handle = report.handle;
+      break;
+    }
+  }
+  if (awaited_handle == kInvalidReportHandle) {
     return;
   }
 
-  ZPDReport& logical = it->second;
+  PollCompletedSubmission();
+  PumpPendingRetire();
 
-  if (logical.pending_segments) {
-    logical.pending_segments--;
+  // Draw-less queries still can't be written until the reports ahead resolve.
+  ZPDReport* wait_report = FindZPDReport(awaited_handle);
+  if (wait_report && !wait_report->pending_segments &&
+      zpd_reports_.front().pending_segments) {
+    wait_report = &zpd_reports_.front();
+  }
+  if (!wait_report || !wait_report->pending_segments) {
+    return;
+  }
+  if (AwaitQueryResolve(wait_report->handle,
+                        wait_report->last_segment_end_submission)) {
+    PumpPendingRetire();
+    return;
   }
 
-  logical.accumulated_samples += raw_samples;
-
-  if (logical.ended && logical.pending_segments == 0) {
-    uint32_t final_value = NormalizeSampleCount(logical.accumulated_samples);
-
-    logical.cached_delta = final_value;
-    logical.has_cached_delta = true;
-    if (logical.end_record) {
-      if (fast_zpd_report_cached_values_.size() >= kFastZPDCacheMaxEntries &&
-          !fast_zpd_report_cached_values_.count(logical.end_record)) {
-        fast_zpd_report_cached_values_.clear();
-      }
-      fast_zpd_report_cached_values_[logical.end_record] = final_value;
-    }
-    if (IsZPDReportCurrent(logical)) {
-      CommitZPDReport(logical, final_value);
-    }
-    logical_zpd_reports_.erase(it);
+  uint64_t now_ms = Clock::QueryHostUptimeMillis();
+  if (!zpd_pending_retire_start_ms_) {
+    zpd_pending_retire_start_ms_ = now_ms;
+    return;
   }
+  if (now_ms - zpd_pending_retire_start_ms_ < kStrictZPDRetireDeadlineMs) {
+    return;
+  }
+
+  ZPDReport& front = zpd_reports_.front();
+  // Keep what resolved, with a floor of one so culling doesn't flash occluded.
+  front.delta.z_pass = std::max<uint64_t>(front.delta.z_pass, 1);
+  front.pending_segments = 0;
+  PumpPendingRetire();
 }
 
 void CommandProcessor::PumpPendingRetire() {
-  ReportHandle handle_to_await = zpd_pending_retire_handle_;
-  if (handle_to_await == kInvalidReportHandle) {
-    return;
-  }
-
-  auto logical_report = logical_zpd_reports_.find(handle_to_await);
-  if (logical_report == logical_zpd_reports_.end()) {
-    // If the report is already gone it retired through another path.
-    // Clear so we don't spin on a handle that no longer exists.
-    zpd_pending_retire_handle_ = kInvalidReportHandle;
-    zpd_pending_retire_stalls_ = 0;
-    return;
-  }
-
-  uint64_t wait_for_submission =
-      logical_report->second.last_segment_end_submission;
-  uint64_t first_submission =
-      logical_report->second.first_segment_end_submission;
-
-  // Early segments can be retired here and, in the best case, the report
-  // fully resolves without any wait.
-  if (first_submission != 0 && first_submission < wait_for_submission &&
-      first_submission <= GetCompletedSubmission()) {
-    PumpQueryResolves();
-    logical_report = logical_zpd_reports_.find(handle_to_await);
-    if (logical_report == logical_zpd_reports_.end()) {
-      zpd_pending_retire_handle_ = kInvalidReportHandle;
-      zpd_pending_retire_stalls_ = 0;
-      return;
+  bool rebase_needed = false;
+  while (!zpd_reports_.empty()) {
+    ZPDReport& front = zpd_reports_.front();
+    if (front.pending_segments) {
+      if (zpd_mode_ == ZPDMode::kStrict) {
+        break;
+      }
+      // A stuck front report would block everything behind it.
+      uint64_t now_ms = Clock::QueryHostUptimeMillis();
+      if (!zpd_pending_retire_start_ms_) {
+        zpd_pending_retire_start_ms_ = now_ms;
+        break;
+      }
+      if (now_ms - zpd_pending_retire_start_ms_ < kFastZPDRetireDeadlineMs) {
+        break;
+      }
+      front.delta.z_pass = std::max<uint64_t>(front.delta.z_pass, 1);
+      front.pending_segments = 0;
     }
-    wait_for_submission = logical_report->second.last_segment_end_submission;
-  }
+    zpd_pending_retire_start_ms_ = 0;
 
-  if (AwaitQueryResolve(handle_to_await, wait_for_submission)) {
-    zpd_pending_retire_handle_ = kInvalidReportHandle;
-    zpd_pending_retire_stalls_ = 0;
-    return;
-  }
-
-  if (wait_for_submission == 0 ||
-      GetCompletedSubmission() >= wait_for_submission) {
-    ++zpd_pending_retire_stalls_;
-  }
-
-  // Abandon if the deadline has elapsed or the stall limit has been reached.
-  // Both are checked to account for varied guest polling behavior.
-  bool deadline_exceeded =
-      (Clock::QueryHostUptimeMillis() - zpd_pending_retire_start_ms_ >=
-       kStrictZPDRetireDeadlineMs);
-  if (deadline_exceeded ||
-      zpd_pending_retire_stalls_ >= kStrictZPDRetireMaxStalls) {
-    // Write the cached delta to guest memory to avoid a sudden occlusion flash.
-    if (IsZPDReportCurrent(logical_report->second)) {
-      uint32_t fallback_delta = logical_report->second.cached_delta
-                                    ? logical_report->second.cached_delta
-                                    : 1;
-      CommitZPDReport(logical_report->second, fallback_delta);
+    zpd_sample_counter_ += front.delta;
+    if (front.speculative) {
+      if (fast_zpd_report_cached_deltas_.size() >= kFastZPDCacheMaxEntries &&
+          !fast_zpd_report_cached_deltas_.count(front.address)) {
+        fast_zpd_report_cached_deltas_.clear();
+      }
+      fast_zpd_report_cached_deltas_[front.address] = front.delta;
     }
-    logical_zpd_reports_.erase(logical_report);
-    zpd_pending_retire_handle_ = kInvalidReportHandle;
-    zpd_pending_retire_stalls_ = 0;
+    if (!front.speculative) {
+      WriteZPDReport(front.address, zpd_sample_counter_);
+    } else if (front.speculative_value != zpd_sample_counter_) {
+      WriteZPDReport(front.address, zpd_sample_counter_);
+      rebase_needed = true;
+    }
+    if (front.awaited) {
+      assert_true(zpd_awaited_report_count_);
+      --zpd_awaited_report_count_;
+    }
+    zpd_reports_.pop_front();
+  }
+
+  if (rebase_needed) {
+    XenosZPDReport running = zpd_sample_counter_;
+    for (ZPDReport& report : zpd_reports_) {
+      assert_true(report.speculative);
+      running += report.speculative_delta;
+      if (report.speculative_value != running) {
+        WriteZPDReport(report.address, running);
+        report.speculative_value = running;
+      }
+    }
+    zpd_speculative_sample_counter_ = running;
+  } else if (zpd_reports_.empty()) {
+    zpd_speculative_sample_counter_ = zpd_sample_counter_;
   }
 }
 
-void CommandProcessor::WriteZPDReport(uint32_t begin_record,
-                                      uint32_t end_record, uint32_t begin_value,
-                                      uint32_t delta_value,
-                                      bool write_begin_record) {
-  xenos::xe_gpu_depth_sample_counts* begin =
-      begin_record
-          ? memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(
-                begin_record)
-          : nullptr;
-  if (!end_record) {
-    return;
-  }
-  xenos::xe_gpu_depth_sample_counts* end =
-      memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(
-          end_record);
-
-  XenosZPDReport::WriteReportDelta(begin, end, begin_value, delta_value,
-                                   write_begin_record);
-}
-
-void CommandProcessor::CommitZPDReport(ZPDReport& report,
-                                       uint32_t delta_value) {
-  uint32_t end_record =
-      report.end_record ? report.end_record
-                        : XenosZPDReport::GetEndRecordBase(report.slot_base);
-  WriteZPDReport(report.begin_record, end_record, report.begin_value,
-                 delta_value, report.begin_record != 0);
-
-  // Advance running total so the next BeginReport on this slot picks up
-  // the correct begin_value.
-  uint32_t saturated_delta = XenosZPDReport::SaturateSampleCount(delta_value);
-  uint32_t end_value = report.begin_value + saturated_delta;
-  zpd_slot_values_[report.slot_base] = end_value;
-}
-
-bool CommandProcessor::IsZPDReportCurrent(const ZPDReport& report) const {
-  auto it = zpd_slot_sequences_.find(report.slot_base);
-  uint64_t current_sequence = it != zpd_slot_sequences_.end() ? it->second : 0;
-  return current_sequence == report.slot_sequence_id;
-}
-
-uint32_t CommandProcessor::NormalizeSampleCount(uint64_t samples) const {
-  if (samples == 0) {
-    return 0;
-  }
-
-  uint64_t scale = zpd_draw_resolution_scale_x_ * zpd_draw_resolution_scale_y_;
-  // Round, don't truncate. 1 guest sample at 2x = 4 host samples, need >= 1.
-  uint64_t normalized = scale <= 1 ? samples : (samples + (scale >> 1)) / scale;
-
-  return static_cast<uint32_t>(std::min<uint64_t>(normalized, UINT32_MAX));
-}
 #define COMMAND_PROCESSOR CommandProcessor
 #include "pm4_command_processor_implement.h"
 }  // namespace gpu

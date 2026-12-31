@@ -9,6 +9,8 @@
 
 #include "xenia/app/emulator_window.h"
 
+#include <regex>
+
 #include "third_party/imgui/imgui.h"
 #include "third_party/stb/stb_image_write.h"
 #if defined(__clang__)
@@ -21,6 +23,7 @@
 #endif
 
 #include "xenia/app/console_settings_dialog.h"
+#include "xenia/app/content_list_dialog.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/clock.h"
 #include "xenia/base/cvar.h"
@@ -78,7 +81,7 @@ DEFINE_bool(fullscreen, false, "Whether to launch the emulator in fullscreen.",
 DEFINE_bool(controller_hotkeys, false, "Hotkeys for Xbox and PS controllers.",
             "General");
 
-DEFINE_bool(auto_check_updates, false,
+DEFINE_bool(auto_check_updates, true,
             "Automatically check for updates on startup and notify if any are "
             "available.",
             "General");
@@ -255,6 +258,17 @@ void EmulatorWindow::SetupGraphicsSystemPresenterPainting() {
 
   ApplyDisplayConfigForCvars();
 
+  emulator_->graphics_system()->SetFrameRateCallback([this]() {
+    if (frame_rate_update_pending_.exchange(true)) {
+      return;
+    }
+
+    app_context_.CallInUIThread([this]() {
+      frame_rate_update_pending_ = false;
+      OnFrameRateUpdated();
+    });
+  });
+
   window_->SetPresenter(presenter);
 
   immediate_drawer_ =
@@ -268,7 +282,15 @@ void EmulatorWindow::SetupGraphicsSystemPresenterPainting() {
   }
 }
 
+void EmulatorWindow::ToggleFrameRateOverlay() {
+  ui::Presenter::ToggleFrameRateOverlay();
+}
+
 void EmulatorWindow::ShutdownGraphicsSystemPresenterPainting() {
+  if (gpu::GraphicsSystem* graphics_system = emulator_->graphics_system()) {
+    graphics_system->SetFrameRateCallback(nullptr);
+  }
+
   Profiler::SetUserIO(kZOrderProfiler, window_.get(), nullptr, nullptr);
   imgui_drawer_->SetPresenterAndImmediateDrawer(nullptr, nullptr);
   immediate_drawer_.reset();
@@ -288,6 +310,8 @@ void EmulatorWindow::OnEmulatorInitialized() {
 
   emulator_initialized_ = true;
   window_->SetMainMenuEnabled(true);
+  UpdateTitle();
+
   // When the user can see that the emulator isn't initializing anymore (the
   // menu isn't disabled), enter fullscreen if requested.
   if (cvars::fullscreen) {
@@ -666,12 +690,7 @@ void EmulatorWindow::ContentInstallDialog::OnDraw(ImGuiIO& io) {
     ImGui::BeginTable(fmt::format("table_{}", entry.name_).c_str(), 2);
     ImGui::TableNextRow(0);
     ImGui::TableSetColumnIndex(0);
-    if (entry.icon_) {
-      ImGui::Image(reinterpret_cast<ImTextureID>(entry.icon_.get()),
-                   ui::default_image_icon_size);
-    } else {
-      ImGui::Dummy(ui::default_image_icon_size);
-    }
+    ui::TitleIcon(entry.icon_.get());
     ImGui::TableNextColumn();
 
     ImGui::Text("Name: %s", entry.name_.c_str());
@@ -705,8 +724,9 @@ void EmulatorWindow::ContentInstallDialog::OnDraw(ImGuiIO& io) {
       ImGui::ProgressBar(static_cast<float>(entry.currently_installed_size_) /
                          entry.content_size_);
 
-      if (entry.currently_installed_size_ != entry.content_size_ &&
-          entry.installation_result_ == X_ERROR_SUCCESS) {
+      if (entry.installation_state_ == Emulator::InstallState::installing ||
+          entry.installation_state_ == Emulator::InstallState::pending ||
+          entry.installation_state_ == Emulator::InstallState::preparing) {
         is_everything_installed = false;
       }
     } else {
@@ -741,51 +761,68 @@ void EmulatorWindow::XMPConfigDialog::OnDraw(ImGuiIO& io) {
   ImGui::SetNextWindowSize(ImVec2(20, 20), ImGuiCond_FirstUseEver);
 
   bool dialog_open = true;
-  if (!ImGui::Begin("Audio Player Menu", &dialog_open,
-                    ImGuiWindowFlags_NoCollapse |
-                        ImGuiWindowFlags_AlwaysAutoResize |
-                        ImGuiWindowFlags_HorizontalScrollbar)) {
+  if (!ImGui::Begin(
+          "Audio Player", &dialog_open,
+          ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
     Close();
     ImGui::End();
     return;
   }
 
   auto audio_player = emulator_window_.emulator_->audio_media_player();
-  using xmp_state = kernel::xam::apps::XmpApp::State;
-  if (audio_player) {
-    ImGui::Text("Audio player status:");
-    ImGui::SameLine();
-    switch (audio_player->GetState()) {
-      case xmp_state::kIdle:
-        ImGui::Text("Idle");
+  if (!audio_player) {
+    ImGui::TextDisabled("Audio player isn't available.");
+  } else if (ImGui::BeginTable("##AudioPlayer", 2,
+                               ImGuiTableFlags_SizingFixedFit)) {
+    using xmp_state = kernel::xam::apps::XmpApp::State;
+    const xmp_state state = audio_player->GetState();
+    const float control_width = ImGui::GetFontSize() * 14.0f;
+    const float button_width = ImGui::GetFontSize() * 5.0f;
+
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Status");
+    ImGui::TableNextColumn();
+    const float control_x = ImGui::GetCursorPosX();
+    ImGui::AlignTextToFramePadding();
+    switch (state) {
+      case xmp_state::kPlaying:
+        ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.45f, 1.0f), "Playing");
         break;
       case xmp_state::kPaused:
-        ImGui::Text("Paused");
-        break;
-      case xmp_state::kPlaying:
-        ImGui::Text("Playing");
+        ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.35f, 1.0f), "Paused");
         break;
       default:
+        ImGui::TextDisabled("Idle");
         break;
     }
-
-    if (audio_player->IsPlaying()) {
-      if (ImGui::Button("Pause")) {
+    ImGui::SameLine();
+    ImGui::SetCursorPosX(control_x + control_width - button_width);
+    ImGui::BeginDisabled(state == xmp_state::kIdle);
+    if (ImGui::Button(state == xmp_state::kPaused ? "Resume" : "Pause",
+                      ImVec2(button_width, 0.0f))) {
+      if (state == xmp_state::kPaused) {
+        audio_player->Continue();
+      } else {
         audio_player->Pause();
       }
-    } else if (audio_player->IsPaused()) {
-      if (ImGui::Button("Resume")) {
-        audio_player->Continue();
-      }
+    }
+    ImGui::EndDisabled();
+
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Volume");
+    ImGui::TableNextColumn();
+    int volume_percent =
+        static_cast<int>(audio_player->GetVolume()->load() * 100.0f + 0.5f);
+    ImGui::SetNextItemWidth(control_width);
+    if (ImGui::SliderInt("##Volume", &volume_percent, 0, 100, "%d%%")) {
+      audio_player->SetVolume(volume_percent / 100.0f);
     }
 
-    volume_ =
-        emulator_window_.emulator_->audio_media_player()->GetVolume()->load();
-
-    if (ImGui::SliderFloat("Audio player volume", &volume_, 0.0f, 1.0f,
-                           "%.2f")) {
-      audio_player->SetVolume(volume_);
-    }
+    ImGui::EndTable();
   }
 
   ImGui::End();
@@ -813,10 +850,10 @@ bool EmulatorWindow::Initialize() {
         MenuItem::Create(MenuItem::Type::kString, "&Open...", "Ctrl+O",
                          std::bind(&EmulatorWindow::FileOpen, this)));
     file_menu->AddChild(std::move(recent_menu));
-    file_menu->AddChild(MenuItem::Create(MenuItem::Type::kSeparator));
     file_menu->AddChild(
-        MenuItem::Create(MenuItem::Type::kString, "Install Content...",
-                         std::bind(&EmulatorWindow::InstallContent, this)));
+        MenuItem::Create(MenuItem::Type::kString, "&Stop Game",
+                         std::bind(&EmulatorWindow::FileClose, this)));
+    file_menu->AddChild(MenuItem::Create(MenuItem::Type::kSeparator));
     zar_menu->AddChild(
         MenuItem::Create(MenuItem::Type::kString, "Create",
                          std::bind(&EmulatorWindow::CreateZarchive, this)));
@@ -824,13 +861,6 @@ bool EmulatorWindow::Initialize() {
         MenuItem::Create(MenuItem::Type::kString, "Extract",
                          std::bind(&EmulatorWindow::ExtractZarchive, this)));
     file_menu->AddChild(std::move(zar_menu));
-#ifdef DEBUG
-    file_menu->AddChild(MenuItem::Create(MenuItem::Type::kSeparator));
-    file_menu->AddChild(
-        MenuItem::Create(MenuItem::Type::kString, "Close",
-                         std::bind(&EmulatorWindow::FileClose, this)));
-#endif  // #ifdef DEBUG
-    file_menu->AddChild(MenuItem::Create(MenuItem::Type::kSeparator));
     file_menu->AddChild(MenuItem::Create(
         MenuItem::Type::kString, "Show content directory...",
         std::bind(&EmulatorWindow::ShowContentDirectory, this)));
@@ -856,9 +886,33 @@ bool EmulatorWindow::Initialize() {
   }
   main_menu->AddChild(std::move(profile_menu));
 
+  // Content Menu
+  auto content_menu = MenuItem::Create(MenuItem::Type::kPopup, "&Content");
+  {
+    content_menu->AddChild(
+        MenuItem::Create(MenuItem::Type::kString, "Install Content",
+                         std::bind(&EmulatorWindow::InstallContent, this)));
+    content_menu->AddChild(
+        MenuItem::Create(MenuItem::Type::kString, "Extract Content",
+                         std::bind(&EmulatorWindow::ExtractContent, this, "")));
+    content_menu->AddChild(MenuItem::Create(
+        MenuItem::Type::kString, "Show Installed Content",
+        std::bind(&EmulatorWindow::ToggleContentListDialog, this)));
+  }
+  main_menu->AddChild(std::move(content_menu));
+
   // CPU menu.
   auto cpu_menu = MenuItem::Create(MenuItem::Type::kPopup, "&CPU");
   {
+    cpu_menu->AddChild(MenuItem::Create(
+        MenuItem::Type::kString, "&Reset Time Scalar", "Numpad *",
+        std::bind(&EmulatorWindow::CpuTimeScalarReset, this)));
+    cpu_menu->AddChild(MenuItem::Create(
+        MenuItem::Type::kString, "Time Scalar /= 2", "Numpad -",
+        std::bind(&EmulatorWindow::CpuTimeScalarSetHalf, this)));
+    cpu_menu->AddChild(MenuItem::Create(
+        MenuItem::Type::kString, "Time Scalar *= 2", "Numpad +",
+        std::bind(&EmulatorWindow::CpuTimeScalarSetDouble, this)));
   }
 #if XE_OPTION_PROFILING
   cpu_menu->AddChild(MenuItem::Create(MenuItem::Type::kSeparator));
@@ -910,9 +964,15 @@ bool EmulatorWindow::Initialize() {
     display_menu->AddChild(
         MenuItem::Create(MenuItem::Type::kString, "&Fullscreen", "F11",
                          std::bind(&EmulatorWindow::ToggleFullscreen, this)));
+    display_menu->AddChild(MenuItem::Create(
+        MenuItem::Type::kString, "Toggle FPS &Overlay", "",
+        std::bind(&EmulatorWindow::ToggleFrameRateOverlay, this)));
     display_menu->AddChild(
         MenuItem::Create(MenuItem::Type::kString, "&Take Screenshot", "F12",
                          std::bind(&EmulatorWindow::TakeScreenshot, this)));
+    display_menu->AddChild(
+        MenuItem::Create(MenuItem::Type::kString, "&Reset window size", "",
+                         [this] { window_->ResetLogicalSizeToDefault(); }));
   }
   main_menu->AddChild(std::move(display_menu));
 
@@ -1104,9 +1164,6 @@ void EmulatorWindow::OnKeyDown(ui::KeyEvent& e) {
     return;
   }
 
-  std::string notificationTitle = "";
-  std::string notificationDesc = "";
-
   switch (e.virtual_key()) {
     case ui::VirtualKey::kO: {
       if (!e.is_ctrl_pressed()) {
@@ -1114,16 +1171,22 @@ void EmulatorWindow::OnKeyDown(ui::KeyEvent& e) {
       }
       FileOpen();
     } break;
+    case ui::VirtualKey::kMultiply: {
+      CpuTimeScalarReset();
+    } break;
+    case ui::VirtualKey::kSubtract: {
+      CpuTimeScalarSetHalf();
+    } break;
+    case ui::VirtualKey::kAdd: {
+      CpuTimeScalarSetDouble();
+    } break;
 
     case ui::VirtualKey::kF3: {
       Profiler::ToggleDisplay();
     } break;
 
     case ui::VirtualKey::kF4: {
-      CycleReadbackResolve();
-      notificationTitle = "Toggle Readback Resolve";
-      const std::string& current = cvars::readback_resolve;
-      notificationDesc = current;
+      GpuTraceFrame();
     } break;
     case ui::VirtualKey::kF5: {
       GpuClearCaches();
@@ -1185,14 +1248,6 @@ void EmulatorWindow::OnKeyDown(ui::KeyEvent& e) {
       return;
   }
 
-  if (!notificationTitle.empty()) {
-    app_context_.CallInUIThread(
-        [imgui_drawer = imgui_drawer(), notificationTitle, notificationDesc]() {
-          new xe::ui::HostNotificationWindow(imgui_drawer, notificationTitle,
-                                             notificationDesc, 0);
-        });
-  }
-
   e.set_handled(true);
 }
 
@@ -1211,17 +1266,23 @@ void EmulatorWindow::OnMouseUp(const ui::MouseEvent& e) {
 }
 
 void EmulatorWindow::TakeScreenshot() {
-  xe::ui::RawImage image;
-
-  imgui_drawer_->EnableNotifications(false);
-
-  if (!GetGraphicsSystemPresenter()->CaptureGuestOutput(image) ||
-      GetGraphicsSystemPresenter() == nullptr) {
+  ui::Presenter* presenter = GetGraphicsSystemPresenter();
+  if (!presenter) {
     XELOGE("Failed to capture guest output for screenshot");
     return;
   }
 
+  xe::ui::RawImage image;
+
+  imgui_drawer_->EnableNotifications(false);
+  const bool captured = presenter->CaptureGuestOutput(image);
   imgui_drawer_->EnableNotifications(true);
+
+  if (!captured) {
+    XELOGE("Failed to capture guest output for screenshot");
+    return;
+  }
+
   ExportScreenshot(image);
 }
 
@@ -1242,17 +1303,19 @@ void EmulatorWindow::ExportScreenshot(const xe::ui::RawImage& image) {
     return;
   }
 
-  // Find where xenia.exe or xenia_canary.exe is located and create a
-  // screenshots folder
-  auto screenshot_path =
-      (xe::filesystem::GetExecutableFolder() / "screenshots" / title_id);
-
-  if (!std::filesystem::exists(screenshot_path)) {
-    std::filesystem::create_directories(screenshot_path);
+  auto screenshot_path = emulator()->storage_root() / "screenshots" / title_id;
+  std::error_code error;
+  std::filesystem::create_directories(screenshot_path, error);
+  if (error) {
+    XELOGE("Failed to create screenshot directory {}: {}", screenshot_path,
+           error.message());
+    return;
   }
 
   std::string filename = fmt::format("{} - {}.png", title_id, datetime);
-  SaveImage(screenshot_path / filename, image);
+  if (!SaveImage(screenshot_path / filename, image)) {
+    return;
+  }
 
   const std::string notification_text =
       fmt::format("Screenshot saved: {}", filename);
@@ -1264,12 +1327,12 @@ void EmulatorWindow::ExportScreenshot(const xe::ui::RawImage& image) {
 }
 
 // Converts a RawImage into a PNG file
-void EmulatorWindow::SaveImage(const std::filesystem::path& filepath,
+bool EmulatorWindow::SaveImage(const std::filesystem::path& filepath,
                                const xe::ui::RawImage& image) {
   auto file = std::ofstream(filepath, std::ios::binary);
   if (!file.is_open()) {
     XELOGE("Failed to open file for writing: {}", filepath);
-    return;
+    return false;
   }
 
   auto result = stbi_write_png_to_func(
@@ -1279,10 +1342,12 @@ void EmulatorWindow::SaveImage(const std::filesystem::path& filepath,
       },
       &file, image.width, image.height, 4, image.data.data(),
       (int)image.stride);
-  if (result == 0) {
+  file.close();
+  if (result == 0 || !file) {
     XELOGE("Failed to write PNG to file: {}", filepath);
-    return;
+    return false;
   }
+  return true;
 }
 
 void EmulatorWindow::ToggleFullscreenOnDoubleClick() {
@@ -1349,7 +1414,28 @@ void EmulatorWindow::FileOpen() {
   }
 }
 
-void EmulatorWindow::FileClose() { emulator_->TerminateTitle(); }
+void EmulatorWindow::FileClose() {
+  emulator_->TerminateTitle();
+  ClearLoaderData();
+  UpdateTitle();
+}
+
+void EmulatorWindow::ExitToDashboard() {
+  FileClose();
+
+  new xe::ui::HostNotificationWindow(imgui_drawer(), "Title Exited",
+                                     "The title exited to the dashboard.", 0);
+}
+
+void EmulatorWindow::ClearLoaderData() {
+  // A swap's launch path and data must not apply to the next title opened.
+  auto xam = emulator_->kernel_state()->GetKernelModule<kernel::xam::XamModule>(
+      "xam.xex");
+
+  if (xam) {
+    xam->loader_data() = {};
+  }
+}
 
 void EmulatorWindow::InstallContent() {
   std::vector<std::filesystem::path> paths;
@@ -1385,6 +1471,68 @@ void EmulatorWindow::InstallContent() {
   auto installationThread = std::thread([this, content_installation_status] {
     for (auto& entry : *content_installation_status) {
       emulator_->InstallContentPackage(entry.path_, entry);
+    }
+  });
+  installationThread.detach();
+
+  new ContentInstallDialog(imgui_drawer_.get(), *this,
+                           content_installation_status);
+}
+
+void EmulatorWindow::ExtractContent(const std::filesystem::path file) {
+  std::vector<std::filesystem::path> package_files;
+  std::filesystem::path extract_dir;
+
+  if (!file.empty()) {
+    package_files.push_back(file);
+  } else {
+    auto file_picker = xe::ui::FilePicker::Create();
+    file_picker->set_mode(ui::FilePicker::Mode::kOpen);
+    file_picker->set_type(ui::FilePicker::Type::kFile);
+    file_picker->set_multi_selection(true);
+    file_picker->set_title("Select Content Package");
+    file_picker->set_extensions({
+        {"All Files (*.*)", "*.*"},
+    });
+
+    if (file_picker->Show(window_.get())) {
+      package_files = file_picker->selected_files();
+    }
+
+    if (package_files.empty()) {
+      return;
+    }
+  }
+  auto save_file_picker = xe::ui::FilePicker::Create();
+  save_file_picker->set_mode(ui::FilePicker::Mode::kOpen);
+  save_file_picker->set_type(ui::FilePicker::Type::kDirectory);
+  save_file_picker->set_title("Select Directory to Extract");
+
+  if (save_file_picker->Show(window_.get())) {
+    extract_dir = save_file_picker->selected_files().front();
+  }
+
+  if (extract_dir.empty()) {
+    return;
+  }
+
+  std::shared_ptr<std::vector<Emulator::ContentInstallEntry>>
+      content_installation_status =
+          std::make_shared<std::vector<Emulator::ContentInstallEntry>>();
+
+  for (const auto& path : package_files) {
+    content_installation_status->push_back({path});
+  }
+
+  for (auto& entry : *content_installation_status) {
+    emulator_->ProcessContentPackageHeader(entry.path_, entry);
+    entry.data_installation_path_ = extract_dir;
+    entry.header_installation_path_ = "";
+  }
+
+  auto installationThread = std::thread([this, content_installation_status] {
+    for (auto& entry : *content_installation_status) {
+      emulator_->ExtractContentPackage(entry.path_, entry);
     }
   });
   installationThread.detach();
@@ -1451,8 +1599,7 @@ void EmulatorWindow::ExtractZarchive() {
         abs_extract_dir = std::filesystem::absolute(extract_dir);
       }
 
-      XELOGI("Extracting zar package: {}\n",
-             zarchive_file_path.filename().string());
+      XELOGI("Extracting zar package: {}\n", zarchive_file_path.filename());
 
       auto result =
           emulator_->ExtractZarchivePackage(abs_path, abs_extract_dir);
@@ -1460,9 +1607,7 @@ void EmulatorWindow::ExtractZarchive() {
       if (result != X_STATUS_SUCCESS) {
         std::error_code ec;
 
-        if (!std::filesystem::is_empty(abs_extract_dir)) {
-          std::filesystem::remove(abs_extract_dir, ec);
-        }
+        std::filesystem::remove(abs_extract_dir, ec);
 
         summary += fmt::format("\nFailed: {}", zarchive_file_path);
 
@@ -1502,7 +1647,8 @@ void EmulatorWindow::CreateZarchive() {
     file_picker->set_mode(ui::FilePicker::Mode::kSave);
     file_picker->set_type(ui::FilePicker::Type::kFile);
     file_picker->set_multi_selection(false);
-    file_picker->set_file_name(content_dirs.front().filename().string());
+    file_picker->set_file_name(
+        xe::path_to_utf8(content_dirs.front().filename()));
     file_picker->set_default_extension("zar");
     file_picker->set_title("Zarchive File");
     file_picker->set_extensions({
@@ -1553,7 +1699,7 @@ void EmulatorWindow::CreateZarchive() {
       // Normalize the path and make absolute.
       auto abs_content_dir = std::filesystem::absolute(content_path);
 
-      XELOGI("Creating zar package: {}\n", zarchive_file.filename().string());
+      XELOGI("Creating zar package: {}\n", zarchive_file.filename());
 
       auto result =
           emulator_->CreateZarchivePackage(abs_content_dir, zarchive_file);
@@ -1682,38 +1828,54 @@ void EmulatorWindow::ToggleDisplayConfigDialog() {
 void EmulatorWindow::ToggleProfilesConfigDialog() {
   if (!profile_config_dialog_) {
     disable_hotkeys_ = true;
-    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI, 1);
+
+    if (emulator_->kernel_state()->xam_state()->IsUIActive()) {
+      return;
+    }
+
+    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI,
+                                                     true);
+    emulator_->kernel_state()->xam_state()->SetUIActive(true);
+
     profile_config_dialog_ =
         std::make_unique<ProfileConfigDialog>(imgui_drawer_.get(), this);
-    emulator_->kernel_state()->xam_state()->xam_dialogs_shown_++;
   } else {
     disable_hotkeys_ = false;
-    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI, 0);
+    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI,
+                                                     false);
     if (profile_config_dialog_->IsClosing()) {
       profile_config_dialog_.release();
     } else {
       profile_config_dialog_.reset();
     }
-    emulator_->kernel_state()->xam_state()->xam_dialogs_shown_--;
+    emulator_->kernel_state()->xam_state()->SetUIActive(false);
   }
 }
 
 void EmulatorWindow::ToggleGamerpicBrowserDialog() {
   if (!gamerpic_browser_dialog_) {
     disable_hotkeys_ = true;
-    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI, 1);
+
+    if (emulator_->kernel_state()->xam_state()->IsUIActive()) {
+      return;
+    }
+
+    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI,
+                                                     true);
+    emulator_->kernel_state()->xam_state()->SetUIActive(true);
+
     gamerpic_browser_dialog_ =
         TitleGamerpicBrowser::Create(imgui_drawer_.get(), this);
-    emulator_->kernel_state()->xam_state()->xam_dialogs_shown_++;
   } else {
     disable_hotkeys_ = false;
-    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI, 0);
+    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI,
+                                                     false);
     if (gamerpic_browser_dialog_->IsClosing()) {
       gamerpic_browser_dialog_.release();
     } else {
       gamerpic_browser_dialog_.reset();
     }
-    emulator_->kernel_state()->xam_state()->xam_dialogs_shown_--;
+    emulator_->kernel_state()->xam_state()->SetUIActive(false);
   }
 }
 
@@ -1740,22 +1902,44 @@ void EmulatorWindow::ToggleConsoleSettingsDialog() {
   }
 }
 
+void EmulatorWindow::ToggleContentListDialog() {
+  if (!content_list_dialog_) {
+    content_list_dialog_ = std::unique_ptr<ContentListDialog>(
+        new ContentListDialog(imgui_drawer_.get(), *this,
+                              emulator_->kernel_state()->content_manager()));
+  } else {
+    if (content_list_dialog_->IsClosing()) {
+      content_list_dialog_.release();
+    } else {
+      content_list_dialog_.reset();
+    }
+  }
+}
+
 void EmulatorWindow::ToggleFriendsDialog() {
   if (!friends_manager_dialog_) {
     disable_hotkeys_ = true;
-    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI, 1);
+
+    if (emulator_->kernel_state()->xam_state()->IsUIActive()) {
+      return;
+    }
+
+    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI,
+                                                     true);
+    emulator_->kernel_state()->xam_state()->SetUIActive(true);
+
     friends_manager_dialog_ =
         std::make_unique<ManagerDialog>(imgui_drawer_.get(), this);
-    emulator_->kernel_state()->xam_state()->xam_dialogs_shown_++;
   } else {
     disable_hotkeys_ = false;
-    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI, 0);
+    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI,
+                                                     false);
     if (friends_manager_dialog_->IsClosing()) {
       friends_manager_dialog_.release();
     } else {
       friends_manager_dialog_.reset();
     }
-    emulator_->kernel_state()->xam_state()->xam_dialogs_shown_--;
+    emulator_->kernel_state()->xam_state()->SetUIActive(false);
   }
 }
 
@@ -1765,76 +1949,108 @@ void EmulatorWindow::ToggleUpdaterDialog() {
         update_info_.valid() ? update_info_.get().update_available : false;
 
     disable_hotkeys_ = true;
-    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI, 1);
+
+    if (emulator_->kernel_state()->xam_state()->IsUIActive()) {
+      return;
+    }
+
+    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI,
+                                                     true);
+    emulator_->kernel_state()->xam_state()->SetUIActive(true);
+
     updater_dialog_ = std::make_unique<UpdaterDialog>(
         updater_, auto_check_update, imgui_drawer_.get(), this);
-    emulator_->kernel_state()->xam_state()->xam_dialogs_shown_++;
   } else {
     disable_hotkeys_ = false;
-    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI, 0);
+    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI,
+                                                     false);
     if (updater_dialog_->IsClosing()) {
       updater_dialog_.release();
     } else {
       updater_dialog_.reset();
     }
-    emulator_->kernel_state()->xam_state()->xam_dialogs_shown_--;
+    emulator_->kernel_state()->xam_state()->SetUIActive(false);
   }
 }
 
 void EmulatorWindow::ToggleCompletionDialog() {
   if (!updater_completion_dialog_) {
     disable_hotkeys_ = true;
-    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI, 1);
+
+    if (emulator_->kernel_state()->xam_state()->IsUIActive()) {
+      return;
+    }
+
+    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI,
+                                                     true);
+    emulator_->kernel_state()->xam_state()->SetUIActive(true);
+
     updater_completion_dialog_ = std::make_unique<UpdaterCompletionDialog>(
         imgui_drawer_.get(), this, cvar::updated);
-    emulator_->kernel_state()->xam_state()->xam_dialogs_shown_++;
   } else {
     disable_hotkeys_ = false;
-    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI, 0);
+    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI,
+                                                     false);
     if (updater_completion_dialog_->IsClosing()) {
       updater_completion_dialog_.release();
     } else {
       updater_completion_dialog_.reset();
     }
-    emulator_->kernel_state()->xam_state()->xam_dialogs_shown_--;
+    emulator_->kernel_state()->xam_state()->SetUIActive(false);
   }
 }
 
 void EmulatorWindow::ToggleNetplaySettingsDialog() {
   if (!netplay_settings_dialog_) {
     disable_hotkeys_ = true;
-    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI, 1);
+
+    if (emulator_->kernel_state()->xam_state()->IsUIActive()) {
+      return;
+    }
+
+    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI,
+                                                     true);
+    emulator_->kernel_state()->xam_state()->SetUIActive(true);
+
     netplay_settings_dialog_ = std::make_unique<NetplaySettingsDialog>(
         imgui_drawer_.get(), this, emulator_->GetNetworkAdapterManager());
-    emulator_->kernel_state()->xam_state()->xam_dialogs_shown_++;
   } else {
     disable_hotkeys_ = false;
-    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI, 0);
+    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI,
+                                                     false);
     if (netplay_settings_dialog_->IsClosing()) {
       netplay_settings_dialog_.release();
     } else {
       netplay_settings_dialog_.reset();
     }
-    emulator_->kernel_state()->xam_state()->xam_dialogs_shown_--;
+    emulator_->kernel_state()->xam_state()->SetUIActive(false);
   }
 }
 
 void EmulatorWindow::ToggleNetplayStatusDialog() {
   if (!netplay_status_dialog_) {
     disable_hotkeys_ = true;
-    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI, 1);
+
+    if (emulator_->kernel_state()->xam_state()->IsUIActive()) {
+      return;
+    }
+
+    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI,
+                                                     true);
+    emulator_->kernel_state()->xam_state()->SetUIActive(true);
+
     netplay_status_dialog_ = std::make_unique<NetplayStatusDialog>(
         imgui_drawer_.get(), this, emulator_->GetNetworkAdapterManager());
-    emulator_->kernel_state()->xam_state()->xam_dialogs_shown_++;
   } else {
     disable_hotkeys_ = false;
-    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI, 0);
+    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI,
+                                                     false);
     if (netplay_status_dialog_->IsClosing()) {
       netplay_status_dialog_.release();
     } else {
       netplay_status_dialog_.reset();
     }
-    emulator_->kernel_state()->xam_state()->xam_dialogs_shown_--;
+    emulator_->kernel_state()->xam_state()->SetUIActive(false);
   }
 }
 
@@ -1911,6 +2127,10 @@ void EmulatorWindow::UpdateTitle() {
       sb.Append(graphics_name);
       sb.Append(">");
     }
+
+    if (emulator()->is_title_open()) {
+      sb.AppendFormat(" | {:.2f} FPS", graphics_system->GetFramesPerSecond());
+    }
   }
 
   if (Clock::guest_time_scalar() != 1.0) {
@@ -1933,6 +2153,8 @@ void EmulatorWindow::UpdateTitle() {
 
   window_->SetTitle(sb.to_string_view());
 }
+
+void EmulatorWindow::OnFrameRateUpdated() { UpdateTitle(); }
 
 void EmulatorWindow::SetInitializingShaderStorage(bool initializing) {
   if (initializing_shader_storage_ == initializing) {
@@ -1999,6 +2221,20 @@ const std::map<int, EmulatorWindow::ControllerHotKey> controller_hotkey_map = {
      EmulatorWindow::ControllerHotKey(
          EmulatorWindow::ButtonFunctions::ToggleControllerVibration,
          "Left Shoulder + Guide = Toggle Controller Vibration", true)},
+
+    // CPU Time Scalar with no rumble feedback
+    {X_INPUT_GAMEPAD_DPAD_DOWN | X_INPUT_GAMEPAD_GUIDE,
+     EmulatorWindow::ControllerHotKey(
+         EmulatorWindow::ButtonFunctions::CpuTimeScalarSetHalf,
+         "D-PAD Down + Guide = Half CPU Scalar")},
+    {X_INPUT_GAMEPAD_DPAD_UP | X_INPUT_GAMEPAD_GUIDE,
+     EmulatorWindow::ControllerHotKey(
+         EmulatorWindow::ButtonFunctions::CpuTimeScalarSetDouble,
+         "D-PAD Up + Guide = Double CPU Scalar")},
+    {X_INPUT_GAMEPAD_DPAD_RIGHT | X_INPUT_GAMEPAD_GUIDE,
+     EmulatorWindow::ControllerHotKey(
+         EmulatorWindow::ButtonFunctions::CpuTimeScalarReset,
+         "D-PAD Right + Guide = Reset CPU Scalar")},
 
     // non-pass through hotkeys
     {X_INPUT_GAMEPAD_Y, EmulatorWindow::ControllerHotKey(
@@ -2110,6 +2346,26 @@ EmulatorWindow::ControllerHotKey EmulatorWindow::ProcessControllerHotkey(
       // Extra Sleep
       xe::threading::Sleep(delay);
       break;
+    case ButtonFunctions::CpuTimeScalarSetHalf:
+      CpuTimeScalarSetHalf();
+
+      notificationTitle = "Time Scalar";
+      notificationDesc =
+          fmt::format("Decreased to {}", Clock::guest_time_scalar());
+      break;
+    case ButtonFunctions::CpuTimeScalarSetDouble:
+      CpuTimeScalarSetDouble();
+
+      notificationTitle = "Time Scalar";
+      notificationDesc =
+          fmt::format("Increased to {}", Clock::guest_time_scalar());
+      break;
+    case ButtonFunctions::CpuTimeScalarReset:
+      CpuTimeScalarReset();
+
+      notificationTitle = "Time Scalar";
+      notificationDesc = fmt::format("Reset to {}", Clock::guest_time_scalar());
+      break;
     case ButtonFunctions::ClearGPUCache:
       GpuClearCaches();
 
@@ -2170,9 +2426,9 @@ EmulatorWindow::ControllerHotKey EmulatorWindow::ProcessControllerHotkey(
 
     // Use filename if title name is empty
     if (recently_launched_titles_[selected_title_index].title_name.empty()) {
-      title_name = recently_launched_titles_[selected_title_index]
-                       .path_to_file.filename()
-                       .string();
+      title_name =
+          xe::path_to_utf8(recently_launched_titles_[selected_title_index]
+                               .path_to_file.filename());
     } else {
       title_name = recently_launched_titles_[selected_title_index].title_name;
     }
@@ -2403,45 +2659,6 @@ xe::X_STATUS EmulatorWindow::RunTitle(
 
   disable_hotkeys_ = false;
 
-  if (profile_config_dialog_) {
-    profile_config_dialog_.reset();
-    emulator_->kernel_state()->xam_state()->xam_dialogs_shown_--;
-  }
-
-  if (gamerpic_browser_dialog_) {
-    gamerpic_browser_dialog_.reset();
-    emulator_->kernel_state()->xam_state()->xam_dialogs_shown_--;
-  }
-
-  if (display_config_dialog_) {
-    display_config_dialog_.reset();
-  }
-
-  if (friends_manager_dialog_) {
-    friends_manager_dialog_.reset();
-    emulator_->kernel_state()->xam_state()->xam_dialogs_shown_--;
-  }
-
-  if (updater_dialog_) {
-    updater_dialog_.reset();
-    emulator_->kernel_state()->xam_state()->xam_dialogs_shown_--;
-  }
-
-  if (updater_completion_dialog_) {
-    updater_completion_dialog_.reset();
-    emulator_->kernel_state()->xam_state()->xam_dialogs_shown_--;
-  }
-
-  if (netplay_settings_dialog_) {
-    netplay_settings_dialog_.reset();
-    emulator_->kernel_state()->xam_state()->xam_dialogs_shown_--;
-  }
-
-  if (netplay_status_dialog_) {
-    netplay_status_dialog_.reset();
-    emulator_->kernel_state()->xam_state()->xam_dialogs_shown_--;
-  }
-
   ClearDialogs();
 
   if (result) {
@@ -2465,6 +2682,36 @@ xe::X_STATUS EmulatorWindow::RunTitle(
   return result;
 }
 
+xe::X_STATUS EmulatorWindow::LaunchNextTitle() {
+  auto xam = emulator_->kernel_state()->GetKernelModule<kernel::xam::XamModule>(
+      "xam.xex");
+
+  // Closed from the window meanwhile, which also dropped the launch request.
+  if (!xam || !emulator_->is_title_open() ||
+      xam->loader_data().host_path.empty()) {
+    return X_STATUS_UNSUCCESSFUL;
+  }
+
+  const std::filesystem::path host_path = xam->loader_data().host_path;
+
+  emulator_->TerminateTitle();
+
+  const xe::X_STATUS result = RunTitle(host_path);
+
+  if (result != X_STATUS_SUCCESS) {
+    ClearLoaderData();
+    UpdateTitle();
+    XELOGE("Failed to launch {} requested by the title: {:08X}",
+           xe::path_to_utf8(host_path), result);
+    new xe::ui::HostNotificationWindow(
+        imgui_drawer(), "Launch Failed",
+        "The title requested another executable that could not be launched.",
+        0);
+  }
+
+  return result;
+}
+
 void EmulatorWindow::RunPreviouslyPlayedTitle() {
   if (recently_launched_titles_.size() >= 1) {
     RunTitle(recently_launched_titles_[0].path_to_file);
@@ -2478,7 +2725,7 @@ void EmulatorWindow::FillRecentlyLaunchedTitlesMenu(
 
     const RecentTitleEntry& entry = recently_launched_titles_[i];
     const std::string item_text = entry.title_name.empty()
-                                      ? entry.path_to_file.string()
+                                      ? xe::path_to_utf8(entry.path_to_file)
                                       : entry.title_name;
 
     recent_menu->AddChild(MenuItem::Create(
@@ -2513,15 +2760,25 @@ void EmulatorWindow::LoadRecentlyLaunchedTitles() {
       std::string title_name =
           entry_table->get_as<std::string>("title_name")->get();
       std::string path = entry_table->get_as<std::string>("path")->get();
+      std::filesystem::path path_to_file = xe::to_path(path);
       std::time_t last_run_time =
           entry_table->get_as<int64_t>("last_run_time")->get();
 
       std::error_code ec = {};
-      if (path.empty() || !std::filesystem::exists(path, ec)) {
+      if (path.empty() || !std::filesystem::exists(path_to_file, ec)) {
         continue;
       }
 
-      recently_launched_titles_.push_back({title_name, path, last_run_time});
+      if (std::ranges::any_of(recently_launched_titles_,
+                              [&path_to_file](const RecentTitleEntry& other) {
+                                return xe::filesystem::IsSamePath(
+                                    other.path_to_file, path_to_file);
+                              })) {
+        continue;
+      }
+
+      recently_launched_titles_.push_back(
+          {title_name, path_to_file, last_run_time});
     }
   }
 }
@@ -2532,15 +2789,10 @@ void EmulatorWindow::AddRecentlyLaunchedTitle(
     return;
   }
 
-  // Check if game is already on list and pop it to front
-  auto entry_index = std::find_if(recently_launched_titles_.cbegin(),
-                                  recently_launched_titles_.cend(),
-                                  [&title_name](const RecentTitleEntry& entry) {
-                                    return entry.title_name == title_name;
-                                  });
-  if (entry_index != recently_launched_titles_.cend()) {
-    recently_launched_titles_.erase(entry_index);
-  }
+  std::erase_if(recently_launched_titles_, [&path_to_file](
+                                               const RecentTitleEntry& entry) {
+    return xe::filesystem::IsSamePath(entry.path_to_file, path_to_file);
+  });
 
   recently_launched_titles_.insert(recently_launched_titles_.cbegin(),
                                    {title_name, path_to_file, time(nullptr)});
@@ -2583,6 +2835,14 @@ void EmulatorWindow::ClearDialogs() {
     console_settings_dialog_.reset();
   }
 
+  if (content_list_dialog_) {
+    content_list_dialog_.reset();
+  }
+
+  if (xmp_config_dialog_) {
+    xmp_config_dialog_.reset();
+  }
+
   if (friends_manager_dialog_) {
     friends_manager_dialog_.reset();
   }
@@ -2599,8 +2859,16 @@ void EmulatorWindow::ClearDialogs() {
     updater_completion_dialog_.reset();
   }
 
+  if (netplay_settings_dialog_) {
+    netplay_settings_dialog_.reset();
+  }
+
+  if (netplay_status_dialog_) {
+    netplay_status_dialog_.reset();
+  }
+
   imgui_drawer_.get()->ClearDialogs();
-  emulator_->kernel_state()->xam_state()->xam_dialogs_shown_ = 0;
+  emulator_->kernel_state()->xam_state()->SetUIActive(false);
 }
 
 }  // namespace app

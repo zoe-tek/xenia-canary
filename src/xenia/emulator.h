@@ -10,8 +10,10 @@
 #ifndef XENIA_EMULATOR_H_
 #define XENIA_EMULATOR_H_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <functional>
 #include <optional>
 #include <string>
@@ -51,6 +53,7 @@ class InputDriver;
 class InputSystem;
 }  // namespace hid
 namespace ui {
+struct CrashReport;
 class ImGuiDrawer;
 class Window;
 }  // namespace ui
@@ -130,14 +133,19 @@ class Emulator {
   // Are we currently running a title?
   bool is_title_open() const { return title_id_.has_value(); }
 
-  uint32_t main_thread_id();
-
   // Window used for displaying graphical output. Can be null.
   ui::Window* display_window() const { return display_window_; }
 
   // ImGui drawer for various kinds of dialogs requested by the guest. Can be
   // null.
   ui::ImGuiDrawer* imgui_drawer() const { return imgui_drawer_; }
+
+  void ShowCrashDialog(ui::CrashReport report);
+
+  // For crashes where ImGui can't be drawn anymore, such as a host GPU loss.
+  // Blocks until the dialog is closed. Returns false without showing anything
+  // if there's no display window.
+  bool ShowNativeCrashDialog(ui::CrashReport report);
 
   // Guest memory system modelling the RAM (both virtual and physical) of the
   // system.
@@ -198,7 +206,7 @@ class Emulator {
   // functions.
   X_STATUS Setup(
       ui::Window* display_window, ui::ImGuiDrawer* imgui_drawer,
-      bool require_cpu_backend,
+      bool require_cpu_backend, bool with_presentation,
       std::function<std::unique_ptr<apu::AudioSystem>(cpu::Processor*)>
           audio_system_factory,
       std::function<std::unique_ptr<gpu::GraphicsSystem>()>
@@ -206,8 +214,37 @@ class Emulator {
       std::function<std::vector<std::unique_ptr<hid::InputDriver>>(ui::Window*)>
           input_driver_factory);
 
-  // Terminates the currently running title.
+  // Terminates the currently running title and releases everything it used,
+  // so that another title can be launched.
   X_STATUS TerminateTitle();
+
+  enum class TitleExitRequest {
+    kNone,
+    kLaunchNext,
+    kDashboard,
+  };
+
+  // Requested by the title through XAM, before it terminates itself with
+  // KernelState::TerminateTitle. That makes WaitUntilExit return through
+  // SignalTitleExit, the title must then be terminated from the host and the
+  // request handled.
+  void RequestTitleExit(TitleExitRequest request) {
+    title_exit_request_ = request;
+  }
+
+  // Wakes WaitUntilExit if the title requested to exit. Called once the host
+  // can see the thread terminating the title, so it waits for that thread
+  // rather than tearing the title down under it.
+  void SignalTitleExit() {
+    if (title_exit_request_ != TitleExitRequest::kNone) {
+      title_exit_event_->Set();
+    }
+  }
+
+  TitleExitRequest ConsumeTitleExitRequest() {
+    title_exit_event_->Reset();
+    return title_exit_request_.exchange(TitleExitRequest::kNone);
+  }
 
   const std::unique_ptr<vfs::Device> CreateVfsDevice(
       const std::filesystem::path& path, const std::string_view mount_path);
@@ -216,6 +253,10 @@ class Emulator {
                      const std::string_view mount_path);
 
   enum class FileSignatureType {
+    XEX0,
+    XEXQ,
+    XEXH,
+    XEX25,
     XEX1,
     XEX2,
     ELF,
@@ -223,6 +264,7 @@ class Emulator {
     LIVE,
     PIRS,
     XISO,
+    XBE,
     ZAR,
     EXE,
     Unknown
@@ -267,6 +309,7 @@ class Emulator {
 
     std::string name_{};
     std::filesystem::path path_;
+    std::filesystem::path filename_;
     std::filesystem::path data_installation_path_;
     std::filesystem::path header_installation_path_;
 
@@ -289,6 +332,9 @@ class Emulator {
 
   // Extract content of package to content specific directory.
   X_STATUS InstallContentPackage(const std::filesystem::path& path,
+                                 ContentInstallEntry& installation_info);
+
+  X_STATUS ExtractContentPackage(const std::filesystem::path& path,
                                  ContentInstallEntry& installation_info);
 
   // Extract content of zar package to desired directory.
@@ -315,6 +361,8 @@ class Emulator {
 
   // The game can request another title to be loaded.
   const std::filesystem::path GetNewDiscPath(std::string window_message = "");
+  // Builds and runs the picker itself. UI thread only.
+  const std::filesystem::path ShowDiscPicker(std::string window_message);
 
   void WaitUntilExit();
 
@@ -335,6 +383,8 @@ class Emulator {
   static void SetPersistentEmulatorFlags(uint64_t new_flags);
   static bool ExceptionCallbackThunk(Exception* ex, void* data);
   bool ExceptionCallback(Exception* ex);
+
+  void AddCrashReportContext(ui::CrashReport& report);
 
   void AddGameConfigLoadCallback(GameConfigLoadCallback* callback);
   void RemoveGameConfigLoadCallback(GameConfigLoadCallback* callback);
@@ -382,6 +432,11 @@ class Emulator {
   kernel::object_ref<kernel::XThread> main_thread_;
   kernel::object_ref<kernel::XHostThread> plugin_loader_thread_;
   std::optional<uint32_t> title_id_;  // Currently running title ID
+  // VFS device the running title was mounted from.
+  std::string title_mount_path_;
+  std::atomic<TitleExitRequest> title_exit_request_ = TitleExitRequest::kNone;
+  std::unique_ptr<threading::Event> title_exit_event_ =
+      threading::Event::CreateManualResetEvent(false);
   std::unique_ptr<kernel::util::GameInfoDatabase> game_info_database_;
   std::unique_ptr<kernel::NetworkAdapterManager> network_adapter_manager_;
   std::unique_ptr<kernel::UPnP> upnp_;

@@ -7,6 +7,8 @@
  ******************************************************************************
  */
 
+#include <algorithm>
+
 #include <X11/Xlib-xcb.h>
 #include <gdk/gdkx.h>
 #include <xcb/xcb.h>
@@ -18,8 +20,59 @@
 #include "xenia/ui/virtual_key.h"
 #include "xenia/ui/window_gtk.h"
 
+#include "embedded_icon.h"
+
 namespace xe {
 namespace ui {
+
+static GdkPixbuf* LoadPixbuf(const void* buffer, size_t size) {
+  GdkPixbufLoader* loader = gdk_pixbuf_loader_new();
+  bool written = gdk_pixbuf_loader_write(
+      loader, static_cast<const guchar*>(buffer), size, nullptr);
+
+  // The loader must be closed even after a failed write.
+  bool closed = gdk_pixbuf_loader_close(loader, nullptr);
+  GdkPixbuf* pixbuf = nullptr;
+
+  if (written && closed) {
+    pixbuf = gdk_pixbuf_loader_get_pixbuf(loader);
+
+    if (pixbuf) {
+      g_object_ref(pixbuf);
+    }
+  }
+
+  g_object_unref(loader);
+  return pixbuf;
+}
+
+static void SetDefaultIconsOnce() {
+  static bool attempted = false;
+
+  if (attempted) {
+    return;
+  }
+
+  attempted = true;
+  GList* icons = nullptr;
+
+  for (size_t i = 0; i < embedded_icon::kAllCount; ++i) {
+    const embedded_icon::Asset& asset = embedded_icon::kAll[i];
+    GdkPixbuf* icon = LoadPixbuf(asset.data, asset.size);
+
+    if (icon) {
+      icons = g_list_append(icons, icon);
+    }
+  }
+
+  if (!icons) {
+    XELOGW("Failed to decode the default window icons");
+    return;
+  }
+
+  gtk_window_set_default_icon_list(icons);
+  g_list_free_full(icons, g_object_unref);
+}
 
 std::unique_ptr<Window> Window::Create(WindowedAppContext& app_context,
                                        const std::string_view title,
@@ -37,6 +90,7 @@ GTKWindow::GTKWindow(WindowedAppContext& app_context,
              desired_logical_height) {}
 
 GTKWindow::~GTKWindow() {
+  *alive_ = false;
   EnterDestructor();
   if (window_) {
     // Set window_ to null to ignore events from now on since this ui::GTKWindow
@@ -48,12 +102,23 @@ GTKWindow::~GTKWindow() {
     box_ = nullptr;
     gtk_widget_destroy(window);
   }
+
+  if (icon_) {
+    g_object_unref(icon_);
+    icon_ = nullptr;
+  }
 }
 
 bool GTKWindow::OpenImpl() {
+  SetDefaultIconsOnce();
+
   window_ = gtk_window_new(GTK_WINDOW_TOPLEVEL);
 
   gtk_window_set_title(GTK_WINDOW(window_), GetTitle().c_str());
+
+  if (icon_) {
+    gtk_window_set_icon(GTK_WINDOW(window_), icon_);
+  }
 
   // Create the vertical box container for the main menu and the drawing area.
   box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
@@ -97,6 +162,12 @@ bool GTKWindow::OpenImpl() {
   g_signal_connect(G_OBJECT(drawing_area_), "draw", G_CALLBACK(DrawHandler),
                    reinterpret_cast<gpointer>(this));
 
+  gtk_drag_dest_set(window_, GTK_DEST_DEFAULT_ALL, nullptr, 0, GDK_ACTION_COPY);
+  gtk_drag_dest_add_uri_targets(window_);
+  g_signal_connect(G_OBJECT(window_), "drag-data-received",
+                   G_CALLBACK(DragDataReceivedHandler),
+                   reinterpret_cast<gpointer>(this));
+
   // Finally show all the widgets in the window, including the main menu.
   gtk_widget_show_all(window_);
 
@@ -118,10 +189,9 @@ bool GTKWindow::OpenImpl() {
   {
     WindowDestructionReceiver destruction_receiver(this);
 
-    // TODO(Triang3l): Report the desired client area size.
-
     GtkAllocation drawing_area_allocation;
     gtk_widget_get_allocation(drawing_area_, &drawing_area_allocation);
+    ReportDesiredLogicalSize(drawing_area_allocation);
     OnActualSizeUpdate(uint32_t(drawing_area_allocation.width),
                        uint32_t(drawing_area_allocation.height),
                        WindowResizeAction::kManual, destruction_receiver);
@@ -209,8 +279,55 @@ void GTKWindow::ApplyNewFullscreen() {
   }
 }
 
+void GTKWindow::ApplyNewDesiredLogicalSize() {
+  // The desired size is the size of the drawing area, while gtk_window_resize
+  // takes the size of the whole window contents, which also include the main
+  // menu outside fullscreen. The menu is detached while in fullscreen, so use
+  // its preferred height rather than the current layout. For a maximized or a
+  // fullscreen window, GTK applies the size when the window is restored.
+  int menu_height = 0;
+  const auto* main_menu = dynamic_cast<const GTKMenuItem*>(GetMainMenu());
+
+  if (main_menu && main_menu->handle()) {
+    int menu_minimum_height = 0;
+    gtk_widget_get_preferred_height(main_menu->handle(), &menu_minimum_height,
+                                    &menu_height);
+  }
+
+  // The GDK_CONFIGURE that follows reports the new actual size.
+  gtk_window_resize(GTK_WINDOW(window_), int(GetDesiredLogicalWidth()),
+                    int(GetDesiredLogicalHeight()) + menu_height);
+}
+
 void GTKWindow::ApplyNewTitle() {
   gtk_window_set_title(GTK_WINDOW(window_), GetTitle().c_str());
+}
+
+void GTKWindow::LoadAndApplyIcon(const void* buffer, size_t size,
+                                 bool can_apply_state_in_current_phase) {
+  GdkPixbuf* new_icon = nullptr;
+
+  if (buffer && size) {
+    new_icon = LoadPixbuf(buffer, size);
+
+    if (!new_icon) {
+      XELOGW("Failed to decode the window icon");
+      return;
+    }
+  } else if (!icon_) {
+    return;
+  }
+
+  // A null icon makes GTK go back to the default icons.
+  if (window_) {
+    gtk_window_set_icon(GTK_WINDOW(window_), new_icon);
+  }
+
+  if (icon_) {
+    g_object_unref(icon_);
+  }
+
+  icon_ = new_icon;
 }
 
 void GTKWindow::ApplyNewMainMenu(MenuItem* old_main_menu) {
@@ -295,7 +412,46 @@ std::unique_ptr<Surface> GTKWindow::CreateSurfaceImpl(
   return nullptr;
 }
 
-void GTKWindow::RequestPaintImpl() { gtk_widget_queue_draw(drawing_area_); }
+void GTKWindow::RequestPaintImpl() {
+  // May be called from the guest output thread, but painting must be done in
+  // the UI thread.
+  // Painting directly rather than via gtk_widget_queue_draw, as GTK defers
+  // draws to its own frame clock, while guest output frames need to be painted
+  // as soon as they're ready, and the presenter limits the frame rate of the UI
+  // itself.
+  if (paint_requested_.exchange(true, std::memory_order_relaxed)) {
+    return;
+  }
+  // Not via CallInUIThread, as a paint may request the next one, and pending
+  // functions are executed until there are none left, which would never let
+  // the main loop handle events. With the same priority as pending functions
+  // so neither can starve the other.
+  gdk_threads_add_idle_full(
+      G_PRIORITY_DEFAULT_IDLE, PaintIdleHandler,
+      new std::pair<GTKWindow*, std::shared_ptr<bool>>(this, alive_),
+      [](gpointer data) {
+        delete static_cast<std::pair<GTKWindow*, std::shared_ptr<bool>>*>(data);
+      });
+}
+
+gboolean GTKWindow::PaintIdleHandler(gpointer data) {
+  const auto& request =
+      *static_cast<std::pair<GTKWindow*, std::shared_ptr<bool>>*>(data);
+  if (!*request.second) {
+    return G_SOURCE_REMOVE;
+  }
+  GTKWindow* window = request.first;
+  window->paint_requested_.store(false, std::memory_order_relaxed);
+  if (!window->drawing_area_) {
+    return G_SOURCE_REMOVE;
+  }
+  if (window->batched_size_update_depth_) {
+    window->batched_size_update_contained_draw_ = true;
+  } else {
+    window->OnPaint();
+  }
+  return G_SOURCE_REMOVE;
+}
 
 void GTKWindow::HandleSizeUpdate(
     WindowDestructionReceiver& destruction_receiver) {
@@ -305,16 +461,26 @@ void GTKWindow::HandleSizeUpdate(
     return;
   }
 
-  // TODO(Triang3l): Report the desired client area size.
-
   GtkAllocation drawing_area_allocation;
   gtk_widget_get_allocation(drawing_area_, &drawing_area_allocation);
+  ReportDesiredLogicalSize(drawing_area_allocation);
   OnActualSizeUpdate(uint32_t(drawing_area_allocation.width),
                      uint32_t(drawing_area_allocation.height),
                      WindowResizeAction::kManual, destruction_receiver);
   if (destruction_receiver.IsWindowDestroyedOrClosed()) {
     return;
   }
+}
+
+void GTKWindow::ReportDesiredLogicalSize(
+    const GtkAllocation& drawing_area_allocation) {
+  if (IsFullscreen() || gtk_window_is_maximized(GTK_WINDOW(window_))) {
+    return;
+  }
+
+  OnDesiredLogicalSizeUpdate(
+      SizeToLogical(uint32_t(std::max(drawing_area_allocation.width, 0))),
+      SizeToLogical(uint32_t(std::max(drawing_area_allocation.height, 0))));
 }
 
 void GTKWindow::BeginBatchedSizeUpdate() {
@@ -346,8 +512,9 @@ void GTKWindow::EndBatchedSizeUpdate(
   }
 }
 
-VirtualKey GTKWindow::TranslateVirtualKey(guint keyval) {
+VirtualKey GTKWindow::TranslateVirtualKeyToUKLayout(guint keyval) {
   switch (keyval) {
+    // Letters
     case GDK_KEY_a:
     case GDK_KEY_A:
       return VirtualKey::kA;
@@ -426,48 +593,166 @@ VirtualKey GTKWindow::TranslateVirtualKey(guint keyval) {
     case GDK_KEY_z:
     case GDK_KEY_Z:
       return VirtualKey::kZ;
-    case GDK_KEY_0:
-      return VirtualKey::k0;
+
+    // Top-row digits & Shift equivalents
     case GDK_KEY_1:
+    case GDK_KEY_exclam:
       return VirtualKey::k1;
     case GDK_KEY_2:
+    case GDK_KEY_quotedbl:  // UK: Shift + 2 = "
       return VirtualKey::k2;
     case GDK_KEY_3:
+    case GDK_KEY_sterling:  // UK: Shift + 3 = £
       return VirtualKey::k3;
     case GDK_KEY_4:
+    case GDK_KEY_dollar:
       return VirtualKey::k4;
     case GDK_KEY_5:
+    case GDK_KEY_percent:
       return VirtualKey::k5;
     case GDK_KEY_6:
+    case GDK_KEY_asciicircum:
       return VirtualKey::k6;
     case GDK_KEY_7:
+    case GDK_KEY_ampersand:
       return VirtualKey::k7;
     case GDK_KEY_8:
+    case GDK_KEY_asterisk:
       return VirtualKey::k8;
     case GDK_KEY_9:
+    case GDK_KEY_parenleft:
       return VirtualKey::k9;
+    case GDK_KEY_0:
+    case GDK_KEY_parenright:
+      return VirtualKey::k0;
+
+    // Numpad Numbers (Num Lock ON)
+    case GDK_KEY_KP_0:
+      return VirtualKey::kNumpad0;
+    case GDK_KEY_KP_1:
+      return VirtualKey::kNumpad1;
+    case GDK_KEY_KP_2:
+      return VirtualKey::kNumpad2;
+    case GDK_KEY_KP_3:
+      return VirtualKey::kNumpad3;
+    case GDK_KEY_KP_4:
+      return VirtualKey::kNumpad4;
+    case GDK_KEY_KP_5:
+      return VirtualKey::kNumpad5;
+    case GDK_KEY_KP_6:
+      return VirtualKey::kNumpad6;
+    case GDK_KEY_KP_7:
+      return VirtualKey::kNumpad7;
+    case GDK_KEY_KP_8:
+      return VirtualKey::kNumpad8;
+    case GDK_KEY_KP_9:
+      return VirtualKey::kNumpad9;
+
+    // Numpad Math Operators & Miscellaneous
+    case GDK_KEY_KP_Multiply:
+      return VirtualKey::kMultiply;
+    case GDK_KEY_KP_Add:
+      return VirtualKey::kAdd;
+    case GDK_KEY_KP_Subtract:
+      return VirtualKey::kSubtract;
+    case GDK_KEY_KP_Divide:
+      return VirtualKey::kDivide;
+    case GDK_KEY_KP_Decimal:
+      return VirtualKey::kDecimal;
+    case GDK_KEY_KP_Begin:
+      return VirtualKey::kClear;
+
+    // Punctuation / OEM Pairs
     case GDK_KEY_semicolon:
+    case GDK_KEY_colon:
       return VirtualKey::kOem1;
-    case GDK_KEY_apostrophe:
-      return VirtualKey::kOem7;
+    case GDK_KEY_equal:
+    case GDK_KEY_plus:
+      return VirtualKey::kOemPlus;
     case GDK_KEY_comma:
+    case GDK_KEY_less:
       return VirtualKey::kOemComma;
+    case GDK_KEY_minus:
+    case GDK_KEY_underscore:
+      return VirtualKey::kOemMinus;
     case GDK_KEY_period:
+    case GDK_KEY_greater:
       return VirtualKey::kOemPeriod;
-    case GDK_KEY_Up:
-      return VirtualKey::kUp;
-    case GDK_KEY_Down:
-      return VirtualKey::kDown;
+    case GDK_KEY_slash:
+    case GDK_KEY_question:
+      return VirtualKey::kOem2;
+    case GDK_KEY_grave:
+    case GDK_KEY_notsign:
+    case GDK_KEY_brokenbar:  // UK: (` / ¬ / ¦)
+      return VirtualKey::kOem3;
+    case GDK_KEY_bracketleft:
+    case GDK_KEY_braceleft:
+      return VirtualKey::kOem4;  // '[{'
+    case GDK_KEY_bracketright:
+    case GDK_KEY_braceright:
+      return VirtualKey::kOem6;  // ']}'
+    case GDK_KEY_apostrophe:
+    case GDK_KEY_at:  // UK: (' / @)
+      return VirtualKey::kOem7;
+    case GDK_KEY_numbersign:
+    case GDK_KEY_asciitilde:  // UK: (# / ~)
+      return VirtualKey::kOem5;
+
+    // Extra physical ISO key
+    case GDK_KEY_backslash:
+    case GDK_KEY_bar:  // UK: '\ |'
+      return VirtualKey::kOem102;
+
+    // Navigation / editing
+    case GDK_KEY_space:
+      return VirtualKey::kSpace;
+    case GDK_KEY_KP_Prior:
+    case GDK_KEY_Page_Up:
+      return VirtualKey::kPrior;
+    case GDK_KEY_KP_Next:
+    case GDK_KEY_Page_Down:
+      return VirtualKey::kNext;
+    case GDK_KEY_KP_End:
+    case GDK_KEY_End:
+      return VirtualKey::kEnd;
+    case GDK_KEY_KP_Home:
+    case GDK_KEY_Home:
+      return VirtualKey::kHome;
+    case GDK_KEY_KP_Left:
     case GDK_KEY_Left:
       return VirtualKey::kLeft;
+    case GDK_KEY_KP_Up:
+    case GDK_KEY_Up:
+      return VirtualKey::kUp;
+    case GDK_KEY_KP_Right:
     case GDK_KEY_Right:
       return VirtualKey::kRight;
+    case GDK_KEY_KP_Down:
+    case GDK_KEY_Down:
+      return VirtualKey::kDown;
+    case GDK_KEY_Select:
+      return VirtualKey::kSelect;
+    case GDK_KEY_Print:
+    case GDK_KEY_Sys_Req:
+      return VirtualKey::kSnapshot;
+    case GDK_KEY_KP_Insert:
+    case GDK_KEY_Insert:
+      return VirtualKey::kInsert;
+    case GDK_KEY_KP_Delete:
+    case GDK_KEY_Delete:
+      return VirtualKey::kDelete;
     case GDK_KEY_BackSpace:
       return VirtualKey::kBack;
     case GDK_KEY_Tab:
       return VirtualKey::kTab;
     case GDK_KEY_Return:
+    case GDK_KEY_KP_Enter:
       return VirtualKey::kReturn;
+    case GDK_KEY_Pause:
+    case GDK_KEY_Break:
+      return VirtualKey::kPause;
+
+    // Modifiers
     case GDK_KEY_Control_L:
       return VirtualKey::kLControl;
     case GDK_KEY_Control_R:
@@ -480,12 +765,14 @@ VirtualKey GTKWindow::TranslateVirtualKey(guint keyval) {
       return VirtualKey::kLShift;
     case GDK_KEY_Shift_R:
       return VirtualKey::kRShift;
-    case GDK_KEY_space:
-      return VirtualKey::kSpace;
     case GDK_KEY_Caps_Lock:
       return VirtualKey::kCapital;
-    case GDK_KEY_Escape:
-      return VirtualKey::kEscape;
+    case GDK_KEY_Num_Lock:
+      return VirtualKey::kNumLock;
+    case GDK_KEY_Scroll_Lock:
+      return VirtualKey::kScroll;
+
+    // Function keys
     case GDK_KEY_F1:
       return VirtualKey::kF1;
     case GDK_KEY_F2:
@@ -510,20 +797,59 @@ VirtualKey GTKWindow::TranslateVirtualKey(guint keyval) {
       return VirtualKey::kF11;
     case GDK_KEY_F12:
       return VirtualKey::kF12;
-    case GDK_KEY_KP_Multiply:
-      return VirtualKey::kMultiply;
-    case GDK_KEY_KP_Add:
-      return VirtualKey::kAdd;
-    case GDK_KEY_KP_Subtract:
-      return VirtualKey::kSubtract;
-    case GDK_KEY_KP_Divide:
-      return VirtualKey::kDivide;
-    case GDK_KEY_Pause:
-    case GDK_KEY_Break:
-      return VirtualKey::kPause;
+    case GDK_KEY_F13:
+      return VirtualKey::kF13;
+    case GDK_KEY_F14:
+      return VirtualKey::kF14;
+    case GDK_KEY_F15:
+      return VirtualKey::kF15;
+    case GDK_KEY_F16:
+      return VirtualKey::kF16;
+    case GDK_KEY_F17:
+      return VirtualKey::kF17;
+    case GDK_KEY_F18:
+      return VirtualKey::kF18;
+    case GDK_KEY_F19:
+      return VirtualKey::kF19;
+    case GDK_KEY_F20:
+      return VirtualKey::kF20;
+    case GDK_KEY_F21:
+      return VirtualKey::kF21;
+    case GDK_KEY_F22:
+      return VirtualKey::kF22;
+    case GDK_KEY_F23:
+      return VirtualKey::kF23;
+    case GDK_KEY_F24:
+      return VirtualKey::kF24;
+
+    // Windows / Super / Menu keys
+    case GDK_KEY_Super_L:
+      return VirtualKey::kLWin;
+    case GDK_KEY_Super_R:
+      return VirtualKey::kRWin;
+    case GDK_KEY_Menu:
+      return VirtualKey::kApps;
+
+    // Media / volume keys
+    case GDK_KEY_AudioMute:
+      return VirtualKey::kVolumeMute;
+    case GDK_KEY_AudioLowerVolume:
+      return VirtualKey::kVolumeDown;
+    case GDK_KEY_AudioRaiseVolume:
+      return VirtualKey::kVolumeUp;
+    case GDK_KEY_AudioNext:
+      return VirtualKey::kMediaNextTrack;
+    case GDK_KEY_AudioPrev:
+      return VirtualKey::kMediaPrevTrack;
+    case GDK_KEY_AudioStop:
+      return VirtualKey::kMediaStop;
+    case GDK_KEY_AudioPause:
+    case GDK_KEY_AudioPlay:
+      return VirtualKey::kMediaPlayPause;
+
     default:
-      XELOGW("Unhandled key code: {}", keyval);
-      return VirtualKey(keyval);
+      XELOGW("Unhandled keyval: {}", keyval);
+      return static_cast<VirtualKey>(keyval);
   }
 }
 
@@ -607,43 +933,39 @@ bool GTKWindow::HandleKeyboard(
   bool shift_pressed = modifiers & GDK_SHIFT_MASK;
   bool ctrl_pressed = modifiers & GDK_CONTROL_MASK;
   bool alt_pressed = modifiers & GDK_META_MASK;
-  bool super_pressed = modifiers & GDK_SUPER_MASK;
+  bool capital_pressed = modifiers & GDK_LOCK_MASK;
 
   // Translate GTK to VK
-  VirtualKey vk = TranslateVirtualKey(event->keyval);
-  uint32_t unicode_char = gdk_keyval_to_unicode(event->keyval);
-
-  bool is_key_pressed = false;
-
-  // Backspace has unicode value but is not printable therefore we want
-  // OnKeyDown not OnKeyChar
-  if (unicode_char > 0) {
-    if (std::isprint(unicode_char)) {
-      is_key_pressed = true;
-      vk = static_cast<VirtualKey>(unicode_char);
-    }
-  }
+  VirtualKey vk = TranslateVirtualKeyToUKLayout(event->keyval);
 
   KeyEvent e(this, vk, 1, event->type == GDK_KEY_RELEASE, shift_pressed,
-             ctrl_pressed, alt_pressed, super_pressed);
-  switch (event->type) {
-    case GDK_KEY_PRESS:
-      if (is_key_pressed) {
-        OnKeyChar(e, destruction_receiver);
-      } else {
-        OnKeyDown(e, destruction_receiver);
+             ctrl_pressed, alt_pressed, capital_pressed);
 
-        if (destruction_receiver.IsWindowDestroyedOrClosed()) {
-          return e.is_handled();
+  switch (event->type) {
+    case GDK_KEY_PRESS: {
+      // Handle OnKeyDown before OnKeyChar so the input driver can update the
+      // unicode for the key press.
+      OnKeyDown(e, destruction_receiver);
+
+      // Guarantee input driver receives the unicode corresponding to its
+      // virtual key.
+      uint16_t unicode_char = gdk_keyval_to_unicode(event->keyval);
+
+      if (unicode_char > 0) {
+        if (g_unichar_isprint(unicode_char)) {
+          e.set_unicode(unicode_char);
+
+          OnKeyChar(e, destruction_receiver);
         }
       }
-      break;
+    } break;
     case GDK_KEY_RELEASE:
       OnKeyUp(e, destruction_receiver);
       break;
     default:
       break;
   }
+
   // Returning immediately anyway - no need to check
   // destruction_receiver.IsWindowDestroyed().
   return e.is_handled();
@@ -759,6 +1081,47 @@ gboolean GTKWindow::DrawingAreaEventHandlerThunk(GtkWidget* widget,
   return window->DrawingAreaEventHandler(event);
 }
 
+void GTKWindow::DragDataReceivedHandler(GtkWidget* widget,
+                                        GdkDragContext* context, gint x, gint y,
+                                        GtkSelectionData* data, guint info,
+                                        guint time, gpointer user_data) {
+  auto* window = static_cast<GTKWindow*>(user_data);
+
+  if (!window || widget != window->window_) {
+    gtk_drag_finish(context, false, false, time);
+    return;
+  }
+
+  // Only the first dropped file is used (other files are ignored).
+  std::filesystem::path path;
+  gchar** uris = gtk_selection_data_get_uris(data);
+
+  if (uris) {
+    if (uris[0]) {
+      gchar* filename = g_filename_from_uri(uris[0], nullptr, nullptr);
+
+      if (filename) {
+        path = filename;
+        g_free(filename);
+      }
+    }
+
+    g_strfreev(uris);
+  }
+
+  // Finish the drag before notifying the listeners, as they may destroy the
+  // window.
+  gtk_drag_finish(context, !path.empty(), false, time);
+
+  if (path.empty()) {
+    return;
+  }
+
+  FileDropEvent e(window, path);
+  WindowDestructionReceiver destruction_receiver(window);
+  window->OnFileDrop(e, destruction_receiver);
+}
+
 gboolean GTKWindow::DrawHandler(GtkWidget* widget, cairo_t* cr,
                                 gpointer user_data) {
   auto* window = static_cast<GTKWindow*>(user_data);
@@ -793,7 +1156,7 @@ GTKMenuItem::GTKMenuItem(Type type, const std::string& text,
   std::string label = text;
   // TODO(dougvj) Would we ever need to escape underscores?
   // Replace & with _ for gtk to see the memonic
-  std::replace(label.begin(), label.end(), '&', '_');
+  std::ranges::replace(label, '&', '_');
   const auto* gtk_label = label.c_str();
   switch (type) {
     case MenuItem::Type::kNormal:

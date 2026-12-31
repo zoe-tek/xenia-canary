@@ -12,6 +12,7 @@
 #include "xenia/base/assert.h"
 #include "xenia/base/byte_order.h"
 #include "xenia/base/cvar.h"
+#include "xenia/base/filesystem.h"
 #include "xenia/base/memory.h"
 #include "xenia/base/profiling.h"
 #include "xenia/base/reset_scope.h"
@@ -32,8 +33,6 @@ DEFINE_bool(disable_context_promotion, false,
             "Disables Context Promotion optimizations, this may be needed for "
             "some sports games, but will reduce performance.",
             "CPU");
-
-DECLARE_bool(debug);
 
 namespace xe {
 namespace cpu {
@@ -61,10 +60,7 @@ PPCTranslator::PPCTranslator(PPCFrontend* frontend) : frontend_(frontend) {
 
   // Passes are executed in the order they are added. Multiple of the same
   // pass type may be used.
-
-  // Disable context promotion for debug, otherwise register changes won't apply
-  // correctly
-  if (!cvars::disable_context_promotion && !cvars::debug) {
+  if (!cvars::disable_context_promotion) {
     if (validate) {
       compiler_->AddPass(std::make_unique<passes::ValidationPass>());
     }
@@ -175,7 +171,7 @@ void PPCTranslator::DumpHIR(GuestFunction* function, PPCHIRBuilder* builder) {
       folder_path.append(&tmpbuf[0]);
     }
 
-    FILE* f = fopen(folder_path.string().c_str(), "w");
+    FILE* f = xe::filesystem::OpenFile(folder_path, "w");
     if (f) {
       fputs(buffer.buffer(), f);
       fclose(f);

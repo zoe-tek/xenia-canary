@@ -12,6 +12,8 @@
 
 #include <cstdarg>
 #include <cstdint>
+#include <cstdio>
+#include <mutex>
 #include <string>
 
 #include "third_party/fmt/include/fmt/format.h"
@@ -59,8 +61,14 @@ class FileLogSink final : public LogSink {
   void Flush() override;
 
  private:
+  static constexpr size_t kBufferSize = 64 * 1024;
+
+  void WriteBuffer();
+
   FILE* file_;
   bool owns_file_;
+  std::mutex buffer_mutex_;
+  std::string buffer_;
 };
 
 class DebugPrintLogSink final : public LogSink {
@@ -130,15 +138,6 @@ void AppendLogLine(LogLevel log_level, const char prefix_char,
                    const std::string_view str,
                    uint32_t log_mask = LogSrc::Uncategorized);
 
-// Non-blocking variant: if the log ring buffer is full, DROP the line instead of
-// spin-waiting for space (the normal AppendLogLine path). Returns true if the
-// line was fully queued, false if it was dropped or truncated. For
-// latency-critical producers -- e.g. a network service thread -- that must never
-// stall on logging even when another thread is flooding the log at debug level.
-bool AppendLogLineNoBlock(LogLevel log_level, const char prefix_char,
-                          const std::string_view str,
-                          uint32_t log_mask = LogSrc::Uncategorized);
-
 template <LogLevel ll>
 struct LoggerBatch {
   char* thrd_buf;       // current position in thread buffer
@@ -158,9 +157,11 @@ struct LoggerBatch {
   void operator()(const char (&fmt)[fmtlen], Ts&&... args) {
     auto tmpres =
         fmt::format_to_n(thrd_buf, thrd_buf_rem, fmt::runtime(fmt), args...);
-    thrd_buf_rem -= tmpres.size;
+    // tmpres.size is the untruncated length.
+    const size_t written = static_cast<size_t>(tmpres.out - thrd_buf);
+    thrd_buf_rem -= written;
     thrd_buf = tmpres.out;
-    total_size += tmpres.size;
+    total_size += written;
   }
 
   void submit(char prefix_char) {

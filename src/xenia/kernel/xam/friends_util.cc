@@ -7,6 +7,8 @@
  ******************************************************************************
  */
 
+#include <sstream>
+
 #include "third_party/fmt/include/fmt/format.h"
 #include "third_party/rapidcsv/src/rapidcsv.h"
 

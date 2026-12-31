@@ -55,7 +55,7 @@ void DiscordPresence::NotPlaying() {
   discordPresence.details = "Standby";
   discordPresence.largeImageKey = "app";
   discordPresence.largeImageText = "Xenia Canary - Netplay";
-  discordPresence.startTimestamp = time(0);
+  discordPresence.startTimestamp = time(nullptr);
   Discord_UpdatePresence(&discordPresence);
 }
 

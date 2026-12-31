@@ -34,6 +34,7 @@ namespace xe {
 namespace app {
 
 class ConsoleSettingsDialog;
+class ContentListDialog;
 
 struct RecentTitleEntry {
   std::string title_name;
@@ -93,6 +94,10 @@ class EmulatorWindow {
   void OnEmulatorInitialized();
 
   xe::X_STATUS RunTitle(const std::filesystem::path& path_to_file);
+  // Replaces the exited title with the one it requested through XAM.
+  xe::X_STATUS LaunchNextTitle();
+  // Cleans up after a title that exited to the dashboard, leaving Xenia open.
+  void ExitToDashboard();
   void UpdateTitle();
   void SetFullscreen(bool fullscreen);
   void ToggleFullscreen();
@@ -101,7 +106,7 @@ class EmulatorWindow {
 
   void TakeScreenshot();
   void ExportScreenshot(const xe::ui::RawImage& image);
-  void SaveImage(const std::filesystem::path& path,
+  bool SaveImage(const std::filesystem::path& path,
                  const xe::ui::RawImage& image);
 
   void UpdateCompletionNotification();
@@ -110,6 +115,7 @@ class EmulatorWindow {
   void ToggleGamerpicBrowserDialog();
   void ToggleXMPConfigDialog();
   void ToggleConsoleSettingsDialog();
+  void ToggleContentListDialog();
   void ToggleFriendsDialog();
   void ToggleUpdaterDialog();
   void ToggleCompletionDialog();
@@ -117,6 +123,8 @@ class EmulatorWindow {
   void ToggleNetplayStatusDialog();
 
   void SetHotkeysState(bool enabled) { disable_hotkeys_ = !enabled; }
+
+  void ExtractContent(const std::filesystem::path file = "");
 
   // Types of button functions for hotkeys.
   enum class ButtonFunctions {
@@ -237,20 +245,13 @@ class EmulatorWindow {
    public:
     XMPConfigDialog(ui::ImGuiDrawer* imgui_drawer,
                     EmulatorWindow& emulator_window)
-        : ui::ImGuiDialog(imgui_drawer), emulator_window_(emulator_window) {
-      if (emulator_window_.emulator_->audio_media_player()) {
-        volume_ = emulator_window_.emulator_->audio_media_player()
-                      ->GetVolume()
-                      ->load();
-      }
-    }
+        : ui::ImGuiDialog(imgui_drawer), emulator_window_(emulator_window) {}
 
    protected:
     void OnDraw(ImGuiIO& io) override;
 
    private:
     EmulatorWindow& emulator_window_;
-    float volume_ = 0.0f;
   };
 
   explicit EmulatorWindow(Emulator* emulator,
@@ -282,6 +283,7 @@ class EmulatorWindow {
   void OnMouseUp(const ui::MouseEvent& e);
   void FileOpen();
   void FileClose();
+  void ClearLoaderData();
   void InstallContent();
   void ExtractZarchive();
   void CreateZarchive();
@@ -320,6 +322,9 @@ class EmulatorWindow {
 
   void ClearDialogs();
 
+  void OnFrameRateUpdated();
+  void ToggleFrameRateOverlay();
+
   Emulator* emulator_;
   ui::WindowedAppContext& app_context_;
   EmulatorWindowListener window_listener_;
@@ -337,13 +342,14 @@ class EmulatorWindow {
   std::string base_title_;
   bool initializing_shader_storage_ = false;
 
+  std::atomic<bool> frame_rate_update_pending_ = false;
   std::shared_ptr<Updater> updater_;
   std::shared_future<CheckForUpdateInfo> update_info_;
   std::atomic<bool> cancel_request;
 
   std::unique_ptr<DisplayConfigDialog> display_config_dialog_;
   std::unique_ptr<ConsoleSettingsDialog> console_settings_dialog_;
-
+  std::unique_ptr<ContentListDialog> content_list_dialog_;
   // Storing pointers and toggling dialog state is useful for broadcasting
   // messages back to guest.
   std::unique_ptr<ProfileConfigDialog> profile_config_dialog_;

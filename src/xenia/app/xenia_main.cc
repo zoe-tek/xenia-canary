@@ -32,7 +32,6 @@
 #include "xenia/base/profiling.h"
 #include "xenia/base/threading.h"
 #include "xenia/config.h"
-#include "xenia/debug/gdb/gdbstub.h"
 #include "xenia/debug/ui/debug_window.h"
 #include "xenia/emulator.h"
 #include "xenia/kernel/XLiveAPI.h"
@@ -46,11 +45,12 @@
 #include "xenia/ui/windowed_app_context.h"
 #include "xenia/vfs/devices/host_path_device.h"
 
+#if XE_PLATFORM_LINUX
+#include "xenia/ui/desktop_entry_gtk.h"
+#endif  // XE_PLATFORM_LINUX
+
 // Available audio systems:
 #include "xenia/apu/nop/nop_audio_system.h"
-#if XE_PLATFORM_LINUX
-#include "xenia/apu/alsa/alsa_audio_system.h"
-#endif  // XE_PLATFORM_LINUX
 #if !XE_PLATFORM_ANDROID
 #include "xenia/apu/sdl/sdl_audio_system.h"
 #endif  // !XE_PLATFORM_ANDROID
@@ -68,23 +68,30 @@
 #endif  // XE_PLATFORM_WIN32
 
 // Available input drivers:
+#if XE_PLATFORM_LINUX
+#include "xenia/hid/keyboard/keyboard_hid.h"
+#endif  // XE_PLATFORM_LINUX
 #include "xenia/hid/nop/nop_hid.h"
 #if !XE_PLATFORM_ANDROID
 #include "xenia/hid/sdl/sdl_hid.h"
 #endif  // !XE_PLATFORM_ANDROID
 #if XE_PLATFORM_WIN32
-#include "xenia/hid/winkey/winkey_hid.h"
+#include "xenia/hid/keyboard/keyboard_hid.h"
 #include "xenia/hid/xinput/xinput_hid.h"
+#endif  // XE_PLATFORM_WIN32
+
+#if XE_PLATFORM_WIN32
+#include "xenia/base/main_win.h"
 #endif  // XE_PLATFORM_WIN32
 
 #if XE_PLATFORM_WIN32
 #define APU_OPTIONS "[any, nop, sdl, xaudio2]"
 #define GPU_OPTIONS "[any, d3d12, vulkan, null]"
-#define HID_OPTIONS "[any, nop, sdl, winkey, xinput]"
+#define HID_OPTIONS "[any, nop, sdl, keyboard, xinput]"
 #elif XE_PLATFORM_LINUX
-#define APU_OPTIONS "[any, alsa, nop, sdl]"
+#define APU_OPTIONS "[any, nop, sdl]"
 #define GPU_OPTIONS "[any, vulkan, null]"
-#define HID_OPTIONS "[any, nop, sdl]"
+#define HID_OPTIONS "[any, nop, sdl, keyboard]"
 #else
 #define APU_OPTIONS "[any, nop, sdl]"
 #define GPU_OPTIONS "[any, vulkan, null]"
@@ -92,6 +99,9 @@
 #endif
 
 DEFINE_string(apu, "any", "Audio system. Use: " APU_OPTIONS, "APU");
+// The ALSA audio system was removed: configs still set to it go back to the
+// default. Other values are kept.
+UPDATE_from_string(apu, 2026, 11, 12, 12, "alsa");
 DEFINE_string(gpu, "any", "Graphics system. Use: " GPU_OPTIONS, "GPU");
 DEFINE_string(hid, "any", "Input system. Use: " HID_OPTIONS, "HID");
 
@@ -139,10 +149,6 @@ DEFINE_transient_bool(portable, true,
 #endif
 
 DECLARE_bool(debug);
-DEFINE_int32(
-    gdbport, 0,
-    "Port for GDBStub debugger to listen on, requires --debug (0 = disable)",
-    "General");
 
 DECLARE_bool(discord);
 
@@ -250,7 +256,7 @@ class EmulatorApp final : public xe::ui::WindowedApp {
       }
 
       // "Specified" path. Winkey is always added on windows.
-      if (name != "winkey") {
+      if (name != "keyboard") {
         auto it = std::find_if(
             creators_.cbegin(), creators_.cend(),
             [&name](const auto& f) { return name.compare(f.name) == 0; });
@@ -266,7 +272,7 @@ class EmulatorApp final : public xe::ui::WindowedApp {
       // Always add winkey for passthrough.
       auto it = std::find_if(
           creators_.cbegin(), creators_.cend(),
-          [&name](const auto& f) { return f.name.compare("winkey") == 0; });
+          [&name](const auto& f) { return f.name.compare("keyboard") == 0; });
       if (it != creators_.cend() && (*it).is_available()) {
         auto instance = (*it).instantiate(std::forward<Args>(args)...);
         if (instance) {
@@ -306,9 +312,6 @@ class EmulatorApp final : public xe::ui::WindowedApp {
 
   // Created on demand, used by the emulator.
   std::unique_ptr<xe::debug::ui::DebugWindow> debug_window_;
-#if XE_PLATFORM_WIN32
-  std::unique_ptr<xe::debug::gdb::GDBStub> debug_gdbstub_;
-#endif
 
   // Refreshing the emulator - placed after its dependencies.
   std::atomic<bool> emulator_thread_quit_requested_;
@@ -341,9 +344,6 @@ std::unique_ptr<apu::AudioSystem> EmulatorApp::CreateAudioSystem(
 #if XE_PLATFORM_WIN32
   factory.Add<apu::xaudio2::XAudio2AudioSystem>("xaudio2");
 #endif  // XE_PLATFORM_WIN32
-#if XE_PLATFORM_LINUX
-  factory.Add<apu::alsa::ALSAAudioSystem>("alsa");
-#endif  // XE_PLATFORM_LINUX
 #if !XE_PLATFORM_ANDROID
   factory.Add<apu::sdl::SDLAudioSystem>("sdl");
 #endif  // !XE_PLATFORM_ANDROID
@@ -477,9 +477,12 @@ std::vector<std::unique_ptr<hid::InputDriver>> EmulatorApp::CreateInputDrivers(
 #if !XE_PLATFORM_ANDROID
     factory.Add("sdl", xe::hid::sdl::Create);
 #endif  // !XE_PLATFORM_ANDROID
+#if XE_PLATFORM_LINUX
+    factory.Add("keyboard", xe::hid::keyboard::Create);
+#endif
 #if XE_PLATFORM_WIN32
     // WinKey input driver should always be the last input driver added!
-    factory.Add("winkey", xe::hid::winkey::Create);
+    factory.Add("keyboard", xe::hid::keyboard::Create);
 #endif  // XE_PLATFORM_WIN32
     for (auto& driver : factory.CreateAll(cvars::hid, window,
                                           EmulatorWindow::kZOrderHidInput)) {
@@ -519,6 +522,25 @@ bool EmulatorApp::OnInitialize() {
 
   config::SetupConfig(storage_root);
 
+  // Honor a storage_root set in the config file, which is read only now.
+  if (!cvars::storage_root.empty()) {
+    const std::filesystem::path config_storage_root =
+        std::filesystem::absolute(cvars::storage_root);
+
+    if (config_storage_root != storage_root) {
+      storage_root = config_storage_root;
+      XELOGI("Storage root from config: {}", storage_root);
+    }
+  }
+
+#if XE_PLATFORM_LINUX
+  xe::ui::InstallDesktopEntry();
+#endif  // XE_PLATFORM_LINUX
+
+#if XE_PLATFORM_WIN32
+  xe::RequestWin32HighPerformance();
+#endif  // XE_PLATFORM_WIN32
+
 #if XE_ARCH_AMD64 == 1
   amd64::InitFeatureFlags();
 #elif XE_ARCH_ARM64 == 1
@@ -552,6 +574,10 @@ bool EmulatorApp::OnInitialize() {
   }
   cache_root = std::filesystem::absolute(cache_root);
   XELOGI("Host cache root: {}", cache_root);
+
+#if XE_PLATFORM_WIN32
+  xe::LogWin32StartupStatus();
+#endif  // XE_PLATFORM_WIN32
 
   if (cvars::discord) {
     discord::DiscordPresence::Initialize();
@@ -634,7 +660,7 @@ void EmulatorApp::EmulatorThread() {
   // Setup and initialize all subsystems. If we can't do something
   // (unsupported system, memory issues, etc) this will fail early.
   X_STATUS result = emulator_->Setup(
-      emulator_window_->window(), emulator_window_->imgui_drawer(), true,
+      emulator_window_->window(), emulator_window_->imgui_drawer(), true, true,
       CreateAudioSystem, CreateGraphicsSystem, CreateInputDrivers);
   if (XFAILED(result)) {
     XELOGE("Failed to setup emulator: {:08X}", result);
@@ -751,35 +777,20 @@ void EmulatorApp::EmulatorThread() {
   // Set a debug handler.
   // This will respond to debugging requests so we can open the debug UI.
   if (cvars::debug) {
-    if (cvars::gdbport > 0) {
-#if XE_PLATFORM_WIN32
-      emulator_->processor()->set_debug_listener_request_handler(
-          [this](xe::cpu::Processor* processor) {
-            if (debug_gdbstub_) {
-              return debug_gdbstub_.get();
-            }
-            debug_gdbstub_ = xe::debug::gdb::GDBStub::Create(emulator_.get(),
-                                                             cvars::gdbport);
-            return debug_gdbstub_.get();
-          });
-      emulator_->processor()->ShowDebugger();
-#endif
-    } else {
-      emulator_->processor()->set_debug_listener_request_handler(
-          [this](xe::cpu::Processor* processor) {
-            if (debug_window_) {
-              return debug_window_.get();
-            }
-            app_context().CallInUIThreadSynchronous([this]() {
-              debug_window_ = xe::debug::ui::DebugWindow::Create(
-                  emulator_.get(), app_context());
-              debug_window_->window()->AddListener(
-                  &debug_window_closed_listener_);
-            });
-            // If failed to enqueue the UI thread call, this will just be null.
+    emulator_->processor()->set_debug_listener_request_handler(
+        [this](xe::cpu::Processor* processor) {
+          if (debug_window_) {
             return debug_window_.get();
+          }
+          app_context().CallInUIThreadSynchronous([this]() {
+            debug_window_ = xe::debug::ui::DebugWindow::Create(emulator_.get(),
+                                                               app_context());
+            debug_window_->window()->AddListener(
+                &debug_window_closed_listener_);
           });
-    }
+          // If failed to enqueue the UI thread call, this will just be null.
+          return debug_window_.get();
+        });
   }
 
   emulator_->on_launch.AddListener([&](auto title_id, const auto& game_title) {
@@ -902,6 +913,19 @@ void EmulatorApp::EmulatorThread() {
   while (!emulator_thread_quit_requested_.load(std::memory_order_relaxed)) {
     xe::threading::Wait(emulator_thread_event_.get(), false);
     emulator_->WaitUntilExit();
+
+    switch (emulator_->ConsumeTitleExitRequest()) {
+      case Emulator::TitleExitRequest::kLaunchNext:
+        app_context().CallInUIThread(
+            [this]() { emulator_window_->LaunchNextTitle(); });
+        break;
+      case Emulator::TitleExitRequest::kDashboard:
+        app_context().CallInUIThread(
+            [this]() { emulator_window_->ExitToDashboard(); });
+        break;
+      case Emulator::TitleExitRequest::kNone:
+        break;
+    }
   }
 }
 

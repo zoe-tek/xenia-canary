@@ -48,7 +48,7 @@ void NetplaySettingsDialog::OnDraw(ImGuiIO& io) {
   if (ImGui::BeginPopupModal(
           "Netplay Settings", &dialog_opened_,
           ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)) {
-    ImGui::SetWindowFontScale(1.05f);
+    ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.05f);
 
     const auto emulator = emulator_window_->emulator();
     const auto kernel_state = emulator->kernel_state();
@@ -390,7 +390,7 @@ void NetplaySettingsDialog::OnDraw(ImGuiIO& io) {
       ImGui::EndPopup();
     }
 
-    ImGui::SetWindowFontScale(1.0f);
+    ImGui::PopFont();
 
     ImGui::EndPopup();
   }
@@ -520,7 +520,7 @@ void NetplayStatusDialog::OnDraw(ImGuiIO& io) {
       ImGui::CloseCurrentPopup();
     }
 
-    ImGui::SetWindowFontScale(1.10f);
+    ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.10f);
 
     const auto emulator = emulator_window_->emulator();
     const auto kernel_state = emulator->kernel_state();
@@ -596,7 +596,7 @@ void NetplayStatusDialog::OnDraw(ImGuiIO& io) {
       ImGui::PopStyleColor(2);
     }
 
-    ImGui::SetWindowFontScale(1.0f);
+    ImGui::PopFont();
 
     ImGui::EndPopup();
   }

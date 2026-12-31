@@ -8,6 +8,9 @@
  */
 
 #include "xenia/kernel/util/presence_string_builder.h"
+
+#include <regex>
+
 #include "xenia/kernel/util/shim_utils.h"
 
 #include "xenia/base/string.h"
@@ -16,7 +19,26 @@ namespace xe {
 namespace kernel {
 namespace util {
 
-AttributeStringFormatter::~AttributeStringFormatter() {}
+namespace {
+
+const std::regex& PresenceIdExtractFromSpecifierRegex() {
+  static const std::regex regex(R"((\{c(\d+)\})|(\{p0x([0-9a-fA-F]{8})\}))");
+  return regex;
+}
+
+const std::wregex& FormatSpecifierReplaceFragmentRegex() {
+  static const std::wregex regex(LR"(\{c\d+\}|\{p0x[0-9a-fA-F]{8}\})");
+  return regex;
+}
+
+const std::wregex& ConsecutiveNewlinesRegex() {
+  static const std::wregex regex(LR"(\n+)");
+  return regex;
+}
+
+}  // namespace
+
+AttributeStringFormatter::~AttributeStringFormatter() = default;
 
 AttributeStringFormatter::AttributeStringFormatter(
     std::u16string_view attribute_string, XLast* title_xlast, uint64_t xuid)
@@ -32,9 +54,10 @@ AttributeStringFormatter::AttributeStringFormatter(
   std::wstring unformated_attribute_string =
       std::wstring(attribute_string_.begin(), attribute_string_.end());
 
-  if (std::regex_search(unformated_attribute_string, consecutive_newlines_)) {
+  if (std::regex_search(unformated_attribute_string,
+                        ConsecutiveNewlinesRegex())) {
     auto formatted_attribute_string = std::regex_replace(
-        unformated_attribute_string, consecutive_newlines_, L"\n");
+        unformated_attribute_string, ConsecutiveNewlinesRegex(), L"\n");
 
     attribute_string_ = std::u16string(formatted_attribute_string.begin(),
                                        formatted_attribute_string.end());
@@ -101,7 +124,7 @@ AttributeStringFormatter::GetAttributeIdFromSpecifier(
     const AttributeStringFormatter::AttributeType specifier_type) const {
   std::smatch string_match;
   if (std::regex_search(specifier, string_match,
-                        presence_id_extract_from_specifier)) {
+                        PresenceIdExtractFromSpecifierRegex())) {
     uint32_t id = 0;
 
     if (specifier_type == AttributeStringFormatter::AttributeType::Context) {
@@ -218,7 +241,7 @@ std::queue<std::string> AttributeStringFormatter::GetPresenceFormatSpecifiers()
       std::wstring(attribute_string_.begin(), attribute_string_.end());
 
   while (std::regex_search(attribute_string, match,
-                           format_specifier_replace_fragment_regex_)) {
+                           FormatSpecifierReplaceFragmentRegex())) {
     for (const auto& presence : match) {
       const std::wstring u16presence = presence.str();
 

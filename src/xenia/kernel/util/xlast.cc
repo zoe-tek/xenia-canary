@@ -23,7 +23,7 @@ namespace util {
 
 #pragma region XLastMatchmakingQuery
 
-XLastMatchmakingQuery::XLastMatchmakingQuery() {}
+XLastMatchmakingQuery::XLastMatchmakingQuery() = default;
 XLastMatchmakingQuery::XLastMatchmakingQuery(
     const pugi::xpath_node query_node) {
   node_ = query_node;

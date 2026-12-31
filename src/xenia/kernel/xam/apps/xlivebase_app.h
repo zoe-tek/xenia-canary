@@ -10,6 +10,8 @@
 #ifndef XENIA_KERNEL_XAM_APPS_XLIVEBASE_APP_H_
 #define XENIA_KERNEL_XAM_APPS_XLIVEBASE_APP_H_
 
+#include <regex>
+
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/xam/app_manager.h"
 
