@@ -18,6 +18,7 @@
 #include "xenia/kernel/xsymboliclink.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/vfs/device.h"
+#include "xenia/vfs/devices/null_device.h"
 #include "xenia/xbox.h"
 
 namespace xe {
@@ -622,6 +623,21 @@ dword_result_t NtQueryDirectoryFile_entry(
   return result;
 }
 DECLARE_XBOXKRNL_EXPORT1(NtQueryDirectoryFile, kFileSystem, kImplemented);
+
+// Raw HDD/cache partitions exposed by CompleteLaunch have no mounted
+// filesystem or dirty blocks. Do not dismount host paths or close the
+// caller's handle.
+dword_result_t IoDismountVolumeByFileHandle_entry(dword_t handle) {
+  auto file = kernel_state()->object_table()->LookupObject<XFile>(handle);
+  if (!file || !file->file()) return X_STATUS_INVALID_HANDLE;
+  if (dynamic_cast<vfs::NullDevice*>(file->device())) {
+    XELOGI("IoDismountVolumeByFileHandle: virtual raw device, no volume state");
+    return X_STATUS_SUCCESS;
+  }
+  XELOGW("IoDismountVolumeByFileHandle: unsupported device");
+  return X_STATUS_NOT_SUPPORTED;
+}
+DECLARE_XBOXKRNL_EXPORT1(IoDismountVolumeByFileHandle, kFileSystem, kStub);
 
 dword_result_t NtFlushBuffersFile_entry(
     dword_t file_handle, pointer_t<X_IO_STATUS_BLOCK> io_status_block_ptr) {

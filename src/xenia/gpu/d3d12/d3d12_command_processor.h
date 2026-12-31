@@ -208,7 +208,7 @@ class D3D12CommandProcessor final : public CommandProcessor {
   // Returns a pipeline with deferred creation by its handle. May return nullptr
   // if failed to create the pipeline.
   ID3D12PipelineState* GetD3D12PipelineByHandle(void* handle) const {
-    return pipeline_cache_->GetD3D12PipelineByHandle(handle);
+    return pipeline_cache_->ResolveForReplay(handle, frame_current_);
   }
 
   // Sets the current cached values to external ones. This is for cache
@@ -619,6 +619,7 @@ class D3D12CommandProcessor final : public CommandProcessor {
   ID3D12GraphicsCommandList* command_list_ = nullptr;
   ID3D12GraphicsCommandList1* command_list_1_ = nullptr;
   ID3D12GraphicsCommandList2* command_list_2_ = nullptr;
+  ID3D12GraphicsCommandList5* command_list_5_ = nullptr;
   DeferredCommandList deferred_command_list_;
 
   // Should bindless textures and samplers be used - many times faster
@@ -790,8 +791,19 @@ class D3D12CommandProcessor final : public CommandProcessor {
   D3D12_RESOURCE_STATES scratch_buffer_state_;
   bool scratch_buffer_used_ = false;
 
+  // Garage shadow maps change many times per frame but rarely reach the
+  // guest CPU. Preserve each watched version on the GPU until requested.
+  uint64_t garage_snapshot_bytes_ = 0;
+  uint32_t garage_snapshots_ = 0;
+  std::atomic<uint32_t> garage_downloads_{0};
+  bool DownloadGarageSnapshot(ID3D12Resource* snapshot, ID3D12Resource* dst,
+                              uint32_t length);
+
   // Per-resolve double-buffered readback for delayed sync
   struct ReadbackBuffer {
+    Microsoft::WRL::ComPtr<ID3D12Resource> snapshot[2];
+    bool local[2] = {};
+    uint64_t prefer_host_until = 0;
     ID3D12Resource* buffers[2] = {nullptr, nullptr};
     uint32_t sizes[2] = {0, 0};
     uint32_t current_index = 0;

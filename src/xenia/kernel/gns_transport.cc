@@ -7,12 +7,15 @@
  ******************************************************************************
  */
 
+#include "xenia/opencombas_stats.h"
 #include "xenia/kernel/gns_transport.h"
 
 #include <cstring>
 
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
+
+DECLARE_bool(opencombas_log_performance);
 
 #ifdef XE_GNS_ENABLED
 #include <algorithm>
@@ -974,6 +977,7 @@ void GNSTransport::PumpThread() {
   // ~5s at the 2ms pump interval (approximate; pump work adds to each tick).
   constexpr int kStatsIntervalTicks = 2500;
   int ticks = 0;
+  int ping_ticks = 0;
   uint64_t last_txp = 0, last_txb = 0, last_rxp = 0, last_rxb = 0;
   while (pump_running_.load()) {
     // Time the callback+service work. If it ever blocks for long, ICE
@@ -987,6 +991,23 @@ void GNSTransport::PumpThread() {
                              .count();
     if (pump_ms > 250) {
       XELOGW("[GNS] pump iteration took {} ms (blocked?)", pump_ms);
+    }
+    if (++ping_ticks >= 500) {
+      ping_ticks = 0;
+      int highest = -1;
+      if (oc::hud.load() || (cvars::opencombas_log_performance && oc::active.load())) {
+        // Only inspect established connections. Never probe or transmit.
+        std::vector<uint32_t> peers;
+        {
+          std::shared_lock<std::shared_mutex> lock(registry_mutex_);
+          for (const auto& peer : ina_to_key_) peers.push_back(peer.first);
+        }
+        for (uint32_t peer : peers) {
+          const auto status = GetPeerStatus(peer);
+          if (status.connected) highest = std::max(highest, status.ping_ms);
+        }
+      }
+      oc::rtt = highest;
     }
     if (++ticks >= kStatsIntervalTicks) {
       const uint64_t txp = g_tx_packets.load(std::memory_order_relaxed);
@@ -1006,6 +1027,7 @@ void GNSTransport::PumpThread() {
     }
     std::this_thread::sleep_for(2ms);
   }
+  oc::rtt = -1;
 }
 
 // Render a guest online IP (network-order s_addr) as dotted-decimal for logs.

@@ -201,12 +201,19 @@ class RenderTargetCache {
     return base_tiles & (edram_tile_count_ - 1);
   }
 
+ private:
+  bool garage_native_ = false;
+
+ public:
   bool IsDrawResolutionScaled() const {
     return draw_resolution_scale_x() > 1 || draw_resolution_scale_y() > 1;
   }
 
+  // Set only at a frame boundary, before the first target lookup.
+  void SetGarageNative(bool enabled) { garage_native_ = enabled; }
+
   // Whether surfaces with this pitch render native per the scale threshold.
-  // Compares the tile-aligned width, so it's a pure function of key fields.
+  // Compares the tile-aligned width, using the same policy for the entire frame.
   bool IsScaleNativeForPitch(uint32_t pitch_tiles_at_32bpp,
                              xenos::MsaaSamples msaa_samples) const;
   // Same for RB_SURFACE_INFO

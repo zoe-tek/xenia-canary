@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include "xenia/opencombas_stats.h"
 #include "xenia/gpu/d3d12/d3d12_command_processor.h"
 #include <chrono>
 #include <cstring>
@@ -31,6 +32,23 @@
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/ui/d3d12/d3d12_presenter.h"
 #include "xenia/ui/d3d12/d3d12_util.h"
+
+DEFINE_bool(opencombas_garage_snapshots, true,
+            "Keep large native garage resolve snapshots on the GPU until a guest read.", "D3D12");
+
+DEFINE_bool(opencombas_native_garage, true,
+            "Render Chromehounds garage surfaces up to 1920 wide at native resolution on Ultra.", "D3D12");
+DEFINE_bool(opencombas_effect_vrs, true,
+            "Use 2x2 variable rate shading for selected additive Chromehounds effects on Ultra.", "D3D12");
+
+DEFINE_bool(opencombas_scale_guard, false,
+            "Limit internal scaling on low memory or non-tiled adapters.",
+            "D3D12");
+
+DEFINE_bool(d3d12_chromehounds_wait_for_shaders, true,
+            "Wait for pending Chromehounds draws to preserve one-time skin "
+            "renders. May cause brief pauses when shaders are first used.",
+            "D3D12");
 
 DEFINE_bool(d3d12_bindless, true,
             "Use bindless resources where available - may improve performance, "
@@ -832,6 +850,15 @@ bool D3D12CommandProcessor::SetupContext() {
   command_list_->QueryInterface(IID_PPV_ARGS(&command_list_1_));
   command_list_->QueryInterface(IID_PPV_ARGS(&command_list_2_));
 
+  D3D12_FEATURE_DATA_D3D12_OPTIONS6 oc_options{};
+  device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, &oc_options, sizeof(oc_options));
+  if (oc_options.VariableShadingRateTier >= D3D12_VARIABLE_SHADING_RATE_TIER_1) {
+    command_list_->QueryInterface(IID_PPV_ARGS(&command_list_5_));
+  }
+  XELOGI("CH VRS tier={} available={} enabled={}",
+         uint32_t(oc_options.VariableShadingRateTier), command_list_5_ != nullptr,
+         cvars::opencombas_effect_vrs);
+
   bindless_resources_used_ =
       cvars::d3d12_bindless &&
       provider.GetResourceBindingTier() >= D3D12_RESOURCE_BINDING_TIER_2;
@@ -845,6 +872,17 @@ bool D3D12CommandProcessor::SetupContext() {
 
   bool has_tiled_resources =
       provider.GetTiledResourcesTier() >= D3D12_TILED_RESOURCES_TIER_1;
+  if (cvars::opencombas_scale_guard) {
+    const auto mb = oc::vram_mb.load();
+    const uint32_t cap = !has_tiled_resources || mb < 6144 ? 1u :
+                         mb < 12288 ? 2u : 3u;
+    if (draw_resolution_scale_x > cap || draw_resolution_scale_y > cap) {
+      XELOGW("OpenCombas: reducing scale for {} MiB VRAM, tiled={}", mb,
+             has_tiled_resources);
+      draw_resolution_scale_x = std::min(draw_resolution_scale_x, cap);
+      draw_resolution_scale_y = std::min(draw_resolution_scale_y, cap);
+    }
+  }
   if (!TextureCache::ClampDrawResolutionScaleToMaxSupported(
           draw_resolution_scale_x, draw_resolution_scale_y, has_tiled_resources,
           provider.GetVirtualAddressBitsPerResource())) {
@@ -857,6 +895,10 @@ bool D3D12CommandProcessor::SetupContext() {
         draw_resolution_scale_x, draw_resolution_scale_y);
   }
 
+  oc::scale = draw_resolution_scale_x;
+  XELOGI("OpenCombas: VRAM={} MiB tiled={} scale={}x{} AF setting={}",
+         oc::vram_mb.load(), has_tiled_resources, draw_resolution_scale_x,
+         draw_resolution_scale_y, cvars::anisotropic_override);
   shared_memory_ =
       std::make_unique<D3D12SharedMemory>(*this, *memory_, trace_writer_);
   if (!shared_memory_->Initialize()) {
@@ -1695,6 +1737,7 @@ void D3D12CommandProcessor::ShutdownContext() {
     ui::d3d12::util::ReleaseAndNull(pair.second.buffers[1]);
   }
   readback_buffers_.clear();
+  garage_snapshot_bytes_ = 0;
 
   ui::d3d12::util::ReleaseAndNull(memexport_readback_buffer_);
   memexport_readback_buffer_size_ = 0;
@@ -1778,6 +1821,7 @@ void D3D12CommandProcessor::ShutdownContext() {
   deferred_command_list_.Reset();
   ui::d3d12::util::ReleaseAndNull(command_list_1_);
   ui::d3d12::util::ReleaseAndNull(command_list_2_);
+  ui::d3d12::util::ReleaseAndNull(command_list_5_);
   ui::d3d12::util::ReleaseAndNull(command_list_);
   ClearCommandAllocatorCache();
 
@@ -2255,6 +2299,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
                                       uint32_t frontbuffer_height) {
   SCOPE_profile_cpu_f("gpu");
   EndZPDFrame();
+  oc::readback = int(GetReadbackResolveMode());
 
   ui::Presenter* presenter = graphics_system_->presenter();
   if (!presenter) {
@@ -2855,10 +2900,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     // so wait for the pipeline.
     if (pipeline_cache_->IsPipelineCreationPendingByHandle(pipeline_handle) &&
         (memexport_used || draw_util::IsAsyncPipelineWaitNeededForDraw(regs))) {
-      do {
-        std::this_thread::sleep_for(std::chrono::microseconds(100));
-      } while (
-          pipeline_cache_->IsPipelineCreationPendingByHandle(pipeline_handle));
+      pipeline_cache_->WaitForDrawPipeline(pipeline_handle);
     }
 
     if (zpd_hybrid &&
@@ -2880,7 +2922,34 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
         return false;
       }
     }
-    if (pipeline_cache_->GetD3D12PipelineByHandle(pipeline_handle) == nullptr) {
+    // Only the driver PSO is outstanding on this path. Memoize eligibility
+    // on the handle so a live config change cannot suppress the replay wait.
+    const bool at_replay = pipeline_cache_->CanWaitAtReplay(pipeline_handle);
+    // A garage paint pass may be rendered only once, even on a large
+    // target. Let the normal ZPD fallback run first. Only stall for the
+    // selected pipeline, and only if the draw would otherwise be dropped.
+    if (!at_replay && !pipeline_cache_->GetD3D12PipelineByHandle(pipeline_handle) &&
+        kernel_state_ && kernel_state_->title_id() == 0x534507D4u &&
+        pipeline_cache_->IsPipelineCreationPendingByHandle(pipeline_handle)) {
+      const auto start = std::chrono::steady_clock::now();
+      const bool wait = cvars::d3d12_chromehounds_wait_for_shaders;
+      if (wait) {
+        pipeline_cache_->WaitForDrawPipeline(pipeline_handle);
+      }
+      const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - start).count();
+      if (wait) {
+        ++oc::waits;
+        oc::wait_us += elapsed_us;
+      }
+      XELOGI("CH pending draw frame={} pitch={} PS={:016X} wait={} us={}",
+             frame_current_,
+             uint32_t(regs.Get<reg::RB_SURFACE_INFO>().surface_pitch),
+             pixel_shader ? pixel_shader->ucode_data_hash() : 0, wait,
+             elapsed_us);
+    }
+    if (!at_replay &&
+        pipeline_cache_->GetD3D12PipelineByHandle(pipeline_handle) == nullptr) {
       XELOGGPU(
           "Skipping draw - pipeline not ready: VS {:016X} mod {:016X}, PS "
           "{:016X} mod {:016X}",
@@ -3199,6 +3268,25 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     viz_predicate_buffer_state_ = D3D12_RESOURCE_STATE_PREDICATION;
   }
 
+  // Restrict coarse shading to single-sample additive effects seen during
+  // SalvoLab volleys. Never change depth, texture baking or UI passes.
+  bool coarse = false;
+  if (pixel_shader && oc::RocketEffect(pixel_shader->ucode_data_hash()) &&
+      host_render_targets_used && draw_resolution_scale_x == 3 &&
+      draw_resolution_scale_y == 3 && !memexport_used && !viz_survey &&
+      !zpd_hybrid && !normalized_depth_control.z_write_enable &&
+      !pixel_shader->writes_depth() && host_msaa_samples == xenos::MsaaSamples::k1X &&
+      (normalized_color_mask & 7) == 7 && oc::active.load()) {
+    const auto blend = regs.Get<reg::RB_BLENDCONTROL>(
+        reg::RB_BLENDCONTROL::rt_register_indices[0]);
+    if (blend.color_srcblend == xenos::BlendFactor::kSrcAlpha &&
+        blend.color_destblend == xenos::BlendFactor::kOne &&
+        blend.color_comb_fcn == xenos::BlendOp::kAdd) {
+      ++oc::effect_draws;
+      coarse = command_list_5_ && cvars::opencombas_effect_vrs;
+      if (coarse) ++oc::coarse_draws;
+    }
+  }
   // Draw.
   OnVIZSurveyDraw(true);
   if (primitive_processing_result.index_buffer_type ==
@@ -3214,8 +3302,10 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
       deferred_command_list_.D3DSetPredication(
           predicate_buffer, predicate_offset, D3D12_PREDICATION_OP_EQUAL_ZERO);
     }
+    if (coarse) deferred_command_list_.SetCoarseShading(true);
     deferred_command_list_.D3DDrawInstanced(
         primitive_processing_result.host_draw_vertex_count, 1, 0, 0);
+    if (coarse) deferred_command_list_.SetCoarseShading(false);
     if (predicate_buffer) {
       deferred_command_list_.D3DSetPredication(nullptr, 0,
                                                D3D12_PREDICATION_OP_EQUAL_ZERO);
@@ -3287,8 +3377,10 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
       deferred_command_list_.D3DSetPredication(
           predicate_buffer, predicate_offset, D3D12_PREDICATION_OP_EQUAL_ZERO);
     }
+    if (coarse) deferred_command_list_.SetCoarseShading(true);
     deferred_command_list_.D3DDrawIndexedInstanced(
         primitive_processing_result.host_draw_vertex_count, 1, 0, 0, 0);
+    if (coarse) deferred_command_list_.SetCoarseShading(false);
     if (predicate_buffer) {
       deferred_command_list_.D3DSetPredication(nullptr, 0,
                                                D3D12_PREDICATION_OP_EQUAL_ZERO);
@@ -3505,13 +3597,41 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
     }
   }
 
+  // A resolve key includes the exact byte length. Snapshot buffers never
+  // resize. Leave the ordinary host buffer available for faults and F4.
+  rb.local[write_index] = false;
+  if (cvars::opencombas_garage_snapshots && !is_scaled &&
+      readback_mode == ReadbackResolveMode::kFull && oc::garage_native.load() &&
+      readback_length >= (1u << 20) && frame_current_ > rb.prefer_host_until) {
+    auto& slot = rb.snapshot[write_index];
+    if (!slot && garage_snapshot_bytes_ + readback_length <= (256u << 20)) {
+      const auto& provider = GetD3D12Provider();
+      D3D12_RESOURCE_DESC desc;
+      ui::d3d12::util::FillBufferResourceDesc(desc, readback_length, D3D12_RESOURCE_FLAG_NONE);
+      // COMMON buffers promote implicitly and decay at ExecuteCommandLists.
+      if (SUCCEEDED(provider.GetDevice()->CreateCommittedResource(
+              &ui::d3d12::util::kHeapPropertiesDefault,
+              provider.GetHeapFlagCreateNotZeroed(), &desc, D3D12_RESOURCE_STATE_COMMON,
+              nullptr, IID_PPV_ARGS(slot.GetAddressOf())))) {
+        garage_snapshot_bytes_ += readback_length;
+      } else {
+        rb.prefer_host_until = frame_current_ + 300;
+      }
+    }
+    rb.local[write_index] = slot.Get() != nullptr;
+    if (rb.local[write_index]) ++garage_snapshots_;
+  }
+  // A previous Full frame may still live only on the GPU. Seed Fast
+  // with a fresh, synchronized copy before reading its other slot.
+  const bool previous_local = rb.local[1 - write_index];
+
   global_lock.unlock();
 
   uint32_t read_index = readback_mode == ReadbackResolveMode::kFast
                             ? 1 - write_index
                             : write_index;
   bool read_cache_miss = readback_mode == ReadbackResolveMode::kFast &&
-                         (rb.buffers[read_index] == nullptr ||
+                         (previous_local || rb.buffers[read_index] == nullptr ||
                           readback_length > rb.sizes[read_index]);
 
   if (is_scaled) {
@@ -3621,7 +3741,8 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
     SubmitBarriers();
     ID3D12Resource* shared_memory_buffer = shared_memory_->GetBuffer();
     deferred_command_list_.D3DCopyBufferRegion(
-        rb.buffers[write_index], 0, shared_memory_buffer, written_address,
+        rb.local[write_index] ? rb.snapshot[write_index].Get() : rb.buffers[write_index],
+        0, shared_memory_buffer, written_address,
         readback_length);
   }
 
@@ -3854,7 +3975,21 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
 
   if (is_opening_frame) {
     frame_open_ = true;
+    const bool garage = cvars::opencombas_native_garage &&
+        oc::active.load() && oc::garage_map.load() &&
+        render_target_cache_->GetPath() == RenderTargetCache::Path::kHostRenderTargets &&
+        texture_cache_->draw_resolution_scale_x() == 3 &&
+        texture_cache_->draw_resolution_scale_y() == 3;
+    render_target_cache_->SetGarageNative(garage);
+    if (oc::garage_native.exchange(garage) != garage) {
+      XELOGI("CH garage native={} frame={}", garage, frame_current_);
+    }
 
+    if ((frame_current_ % 120 == 0 || !garage) && garage_snapshots_) {
+      XELOGI("CH garage snapshots={} downloads={} pool_kib={}", garage_snapshots_,
+             garage_downloads_.exchange(0), garage_snapshot_bytes_ >> 10);
+      garage_snapshots_ = 0;
+    }
     // Swap all readback buffers for delayed sync (one frame behind)
     for (auto& pair : readback_buffers_) {
       pair.second.current_index = 1 - pair.second.current_index;
@@ -3877,6 +4012,9 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
           }
           if (it->second.buffers[1] != nullptr) {
             it->second.buffers[1]->Release();
+          }
+          for (auto& snapshot : it->second.snapshot) {
+            if (snapshot) garage_snapshot_bytes_ -= snapshot->GetDesc().Width;
           }
           it = readback_buffers_.erase(it);
         } else {
@@ -3995,7 +4133,7 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
     command_allocator->Reset();
     command_list_->Reset(command_allocator, nullptr);
     deferred_command_list_.Execute(command_list_, command_list_1_,
-                                   command_list_2_);
+                                   command_list_2_, command_list_5_);
     command_list_->Close();
     ID3D12CommandList* execute_command_lists[] = {command_list_};
     direct_queue->ExecuteCommandLists(1, execute_command_lists);
@@ -5869,6 +6007,34 @@ ID3D12Resource* D3D12CommandProcessor::RequestReadbackBuffer(uint32_t size) {
   return memexport_readback_buffer_;
 }
 
+// Called under the existing read-watch lock, after the source submission
+// fence has completed. A CPU read can be on a non-GPU thread. Use an
+// independent list and fence, never the GPU thread's allocator or timeline.
+bool D3D12CommandProcessor::DownloadGarageSnapshot(
+    ID3D12Resource* snapshot, ID3D12Resource* dst, uint32_t length) {
+  using Microsoft::WRL::ComPtr;
+  const auto& provider = GetD3D12Provider();
+  auto device = provider.GetDevice();
+  auto queue = provider.GetDirectQueue();
+  ComPtr<ID3D12CommandAllocator> allocator;
+  ComPtr<ID3D12GraphicsCommandList> list;
+  ComPtr<ID3D12Fence> fence;
+  if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                            IID_PPV_ARGS(&allocator))) ||
+      FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+          allocator.Get(), nullptr, IID_PPV_ARGS(&list))) ||
+      FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+    return false;
+  }
+  list->CopyBufferRegion(dst, 0, snapshot, 0, length);
+  if (FAILED(list->Close())) return false;
+  ID3D12CommandList* lists[] = {list.Get()};
+  queue->ExecuteCommandLists(1, lists);
+  return SUCCEEDED(queue->Signal(fence.Get(), 1)) &&
+         SUCCEEDED(fence->SetEventOnCompletion(1, nullptr)) &&
+         fence->GetCompletedValue() == 1;
+}
+
 void D3D12CommandProcessor::CopyResolveReadbackToGuest(
     const ResolveReadback& resolve) {
   auto it = readback_buffers_.find(resolve.key);
@@ -5884,6 +6050,17 @@ void D3D12CommandProcessor::CopyResolveReadbackToGuest(
     return;
   }
 
+  auto& rb = it->second;
+  if (rb.local[resolve.buffer_index]) {
+    rb.prefer_host_until = rb.last_used_frame + 120;
+    ++garage_downloads_;
+    if (!DownloadGarageSnapshot(rb.snapshot[resolve.buffer_index].Get(),
+                                buffer, resolve.length)) {
+      XELOGE("CH garage snapshot download failed");
+      return;
+    }
+    rb.local[resolve.buffer_index] = false;
+  }
   D3D12_RANGE readback_range;
   readback_range.Begin = 0;
   readback_range.End = resolve.length;

@@ -41,7 +41,8 @@ class DeferredCommandList {
   void Reset();
   void Execute(ID3D12GraphicsCommandList* command_list,
                ID3D12GraphicsCommandList1* command_list_1,
-               ID3D12GraphicsCommandList2* command_list_2);
+               ID3D12GraphicsCommandList2* command_list_2,
+               ID3D12GraphicsCommandList5* command_list_5);
 
   D3D12_RECT* ClearDepthStencilViewAllocatedRects(
       D3D12_CPU_DESCRIPTOR_HANDLE depth_stencil_view,
@@ -213,6 +214,10 @@ class DeferredCommandList {
     args.query_count = query_count;
     args.destination_buffer = destination_buffer;
     args.destination_offset = destination_offset;
+  }
+
+  void SetCoarseShading(bool coarse) {
+    WriteCommand(coarse ? Command::kCoarseShading : Command::kFullShading, 0);
   }
 
   void D3DSetPredication(ID3D12Resource* buffer, UINT64 aligned_buffer_offset,
@@ -530,6 +535,8 @@ class DeferredCommandList {
     kD3DBeginQuery,
     kD3DEndQuery,
     kD3DResolveQueryData,
+    kCoarseShading,
+    kFullShading,
     kD3DSetPredication,
     kD3DIASetIndexBuffer,
     kD3DIASetPrimitiveTopology,

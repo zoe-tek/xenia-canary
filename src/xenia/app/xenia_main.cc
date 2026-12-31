@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include "xenia/opencombas_stats.h"
 #include <atomic>
 #include <cstdlib>
 #include <functional>
@@ -39,6 +40,8 @@
 #include "xenia/kernel/xam/xam_module.h"
 #include "xenia/ui/file_picker.h"
 #include "xenia/ui/imgui_host_notification.h"
+#include "xenia/ui/imgui_dialog.h"
+#include "third_party/imgui/imgui.h"
 #include "xenia/ui/window.h"
 #include "xenia/ui/window_listener.h"
 #include "xenia/ui/windowed_app.h"
@@ -59,6 +62,7 @@
 #endif  // XE_PLATFORM_WIN32
 
 // Available graphics systems:
+#include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/null/null_graphics_system.h"
 #if !XE_PLATFORM_MAC
 #include "xenia/gpu/vulkan/vulkan_graphics_system.h"
@@ -162,6 +166,29 @@ DECLARE_bool(upnp);
 
 namespace xe {
 namespace app {
+
+class WarmupDialog final : public ui::ImGuiDialog {
+ public:
+  explicit WarmupDialog(ui::ImGuiDrawer* drawer) : ImGuiDialog(drawer) {}
+  void OnDraw(ImGuiIO& io) override {
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.8f),
+                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowBgAlpha(0.91f);
+    if (ImGui::Begin("##ocWarm", nullptr, ImGuiWindowFlags_NoDecoration |
+                     ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
+                     ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing)) {
+      const auto total = oc::cached.load(), done = oc::completed.load();
+      ImGui::Text("OpenCombas  /  Preparing graphics");
+      if (total) {
+        ImGui::Text("%u shaders   %u / %u pipelines", oc::shaders.load(), done, total);
+        ImGui::ProgressBar(float(done) / float(total), ImVec2(300, 8), "");
+      } else {
+        ImGui::TextUnformatted("Reading shader cache...");
+      }
+    }
+    ImGui::End();
+  }
+};
 
 class EmulatorApp final : public xe::ui::WindowedApp {
  public:
@@ -310,6 +337,7 @@ class EmulatorApp final : public xe::ui::WindowedApp {
 
   std::unique_ptr<Emulator> emulator_;
   std::unique_ptr<EmulatorWindow> emulator_window_;
+  std::unique_ptr<WarmupDialog> warmup_;
 
   // Created on demand, used by the emulator.
   std::unique_ptr<xe::debug::ui::DebugWindow> debug_window_;
@@ -524,7 +552,7 @@ bool EmulatorApp::OnInitialize() {
   config::SetupConfig(storage_root);
   // The legacy v15 binary used auto. Stock Canary interprets unknown modes as Fast.
   if (cvars::readback_resolve == "auto") {
-    OVERRIDE_string(readback_resolve, "full");
+    gpu::SetReadbackResolveMode("full");
   }
 
   // Honor a storage_root set in the config file, which is read only now.
@@ -860,6 +888,11 @@ void EmulatorApp::EmulatorThread() {
   emulator_->on_shader_storage_initialization.AddListener(
       [this](bool initializing) {
         app_context().CallInUIThread([this, initializing]() {
+          if (initializing && oc::warming.load()) {
+            warmup_ = std::make_unique<WarmupDialog>(emulator_window_->imgui_drawer());
+          } else {
+            warmup_.reset();
+          }
           emulator_window_->SetInitializingShaderStorage(initializing);
         });
       });

@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include "xenia/opencombas_stats.h"
 #include "xenia/app/emulator_window.h"
 
 #include <regex>
@@ -183,7 +184,7 @@ using namespace xe::hid;
 using namespace xe::gpu;
 
 constexpr std::string_view kRecentlyPlayedTitlesFilename = "recent.toml";
-constexpr std::string_view kBaseTitle = "OpenCombas v15 dev | Xenia Canary";
+constexpr std::string_view kBaseTitle = "OpenCombas v15 Graphics Test 3 | Xenia Canary";
 
 static const char* ReadbackLabel() {
   if (cvars::readback_resolve == "full") return "Full (on demand)";
@@ -424,17 +425,13 @@ void EmulatorWindow::DisplayConfigDialog::OnDraw(ImGuiIO& io) {
     return;
   }
 
-  // In the top-left corner so it's close to the menu bar from where it was
-  // opened.
-  // Origin Y coordinate 20 was taken from the Dear ImGui demo.
-  ImGui::SetNextWindowPos(ImVec2(20, 20), ImGuiCond_FirstUseEver);
+  // Leave room for both rows of the optional performance overlay.
+  float top = 8.0f + 25.0f * std::max(1.0f, std::floor((io.DisplaySize.y + 180.0f) / 360.0f));
+  ImGui::SetNextWindowPos(ImVec2(20, top), ImGuiCond_FirstUseEver);
   ImGui::SetNextWindowSize(ImVec2(20, 20), ImGuiCond_FirstUseEver);
-  // Alpha from Dear ImGui tooltips (0.35 from the overlay provides too low
-  // visibility). Translucent so some effect of the changes can still be seen
-  // through it.
-  ImGui::SetNextWindowBgAlpha(0.6f);
+  ImGui::SetNextWindowBgAlpha(0.94f);
   bool dialog_open = true;
-  if (!ImGui::Begin("Post-processing", &dialog_open,
+  if (!ImGui::Begin("Graphics presets and post-processing", &dialog_open,
                     ImGuiWindowFlags_NoCollapse |
                         ImGuiWindowFlags_AlwaysAutoResize |
                         ImGuiWindowFlags_HorizontalScrollbar)) {
@@ -445,6 +442,47 @@ void EmulatorWindow::DisplayConfigDialog::OnDraw(ImGuiIO& io) {
 
   // Even if the close button has been pressed, still paint everything not to
   // have one frame with an empty window.
+
+  // Resolution-dependent resources are created during GPU initialization.
+  // Save the launcher selection without changing the current session.
+  const auto preset_path =
+      emulator_window_.emulator()->storage_root().parent_path() / "Preset.txt";
+  if (!preset_loaded_) {
+    preset_loaded_ = true;
+    std::ifstream input(preset_path);
+    input >> launch_preset_;
+  }
+  if (!launch_preset_.empty()) {
+    ImGui::TextUnformatted("OpenCombas   /   Next launch");
+    ImGui::Text("Current render scale  %ux", oc::scale.load());
+    static constexpr const char* names[] = {
+        "performance", "balanced", "quality", "ultra"};
+    static constexpr const char* labels[] = {
+        "Performance  1x", "Balanced  1x", "Quality  2x", "Ultra  3x"};
+    for (size_t i = 0; i < 4; ++i) {
+      if (i) ImGui::SameLine();
+      if (ImGui::RadioButton(labels[i], launch_preset_ == names[i])) {
+        auto temp = preset_path;
+        temp += ".new";
+        std::ofstream output(temp, std::ios::binary | std::ios::trunc);
+        output << names[i] << '\n';
+        output.close();
+        std::error_code ec;
+        if (output) std::filesystem::rename(temp, preset_path, ec);
+        if (output && !ec) {
+          launch_preset_ = names[i];
+          preset_message_ = "Saved. Restart with Play or Multiplayer to apply.";
+          XELOGI("OpenCombas next launch preset={}", launch_preset_);
+        } else {
+          preset_message_ = "Could not save Preset.txt. Check folder permissions.";
+        }
+      }
+    }
+    ImGui::TextUnformatted(preset_message_.empty()
+        ? "Restart via the launcher to apply a preset. Effects below change live."
+        : preset_message_.c_str());
+    ImGui::Separator();
+  }
 
   // Prevent user confusion which has been reported multiple times.
   ImGui::TextUnformatted("All effects can be used on GPUs of any brand.");
@@ -957,7 +995,7 @@ bool EmulatorWindow::Initialize() {
   auto display_menu = MenuItem::Create(MenuItem::Type::kPopup, "&Display");
   {
     display_menu->AddChild(MenuItem::Create(
-        MenuItem::Type::kString, "&Post-processing settings", "F6",
+        MenuItem::Type::kString, "Graphics &presets and post-processing", "F6",
         std::bind(&EmulatorWindow::ToggleDisplayConfigDialog, this)));
   }
   display_menu->AddChild(MenuItem::Create(MenuItem::Type::kSeparator));
@@ -966,7 +1004,7 @@ bool EmulatorWindow::Initialize() {
         MenuItem::Create(MenuItem::Type::kString, "&Fullscreen", "F11",
                          std::bind(&EmulatorWindow::ToggleFullscreen, this)));
     display_menu->AddChild(MenuItem::Create(
-        MenuItem::Type::kString, "Toggle FPS &Overlay", "",
+        MenuItem::Type::kString, "Toggle Performance &Overlay", "F8",
         std::bind(&EmulatorWindow::ToggleFrameRateOverlay, this)));
     display_menu->AddChild(
         MenuItem::Create(MenuItem::Type::kString, "&Take Screenshot", "F12",
@@ -1192,6 +1230,11 @@ void EmulatorWindow::OnKeyDown(ui::KeyEvent& e) {
     case ui::VirtualKey::kF6: {
       ToggleDisplayConfigDialog();
     } break;
+#ifndef DEBUG
+    case ui::VirtualKey::kF8: {
+      ToggleFrameRateOverlay();
+    } break;
+#endif
     case ui::VirtualKey::kF11: {
       ToggleFullscreen();
     } break;

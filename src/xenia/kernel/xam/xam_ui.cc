@@ -12,6 +12,7 @@
 #include <cctype>
 #include <cfloat>
 #include <mutex>
+#include <regex>
 
 #include "xenia/app/emulator_window.h"
 #include "xenia/base/hash.h"
@@ -1570,7 +1571,8 @@ bool xeDrawFriendsContent(
 
     ImVec2 search_pos_input_start = ImGui::GetCursorPos();
 
-    args.filter.Draw("##Search", window_width);
+    ImGui::SetNextItemWidth(window_width);
+    args.filter.Draw("##Search");
 
     if (ImGui::IsItemHovered()) {
       ImGui::SetTooltip("Right Click/Gamepad A");

@@ -7,6 +7,9 @@
  ******************************************************************************
  */
 
+#include <chrono>
+#include "xenia/opencombas_stats.h"
+#include <unordered_set>
 #include "xenia/gpu/d3d12/pipeline_cache.h"
 
 #include <cmath>
@@ -39,6 +42,11 @@
 #include "xenia/ui/d3d12/d3d12_util.h"
 
 #include "third_party/fmt/include/fmt/xchar.h"
+
+DECLARE_bool(d3d12_chromehounds_wait_for_shaders);
+DEFINE_bool(opencombas_parallel_pipelines, false,
+            "Compile Chromehounds graphics pipelines while recording draws. "
+            "Require the final pipeline before replaying each draw.", "D3D12");
 
 DEFINE_bool(d3d12_dxbc_disasm, false,
             "Disassemble DXBC shaders after generation.", "D3D12");
@@ -252,6 +260,13 @@ void PipelineCache::InitializeShaderStorage(
     const std::filesystem::path& cache_root, uint32_t title_id, bool blocking,
     std::function<void()> completion_callback) {
   ShutdownShaderStorage();
+  oc::active = title_id == 0x534507D4u;
+  oc::cached = oc::completed = oc::failures = 0;
+  oc::waits = 0;
+  oc::wait_us = 0;
+  oc::garage_map = oc::garage_native = false;
+  oc::effect_draws = oc::coarse_draws = 0;
+  oc::shaders = uint32_t(shaders_.size());
 
   bool edram_rov_used = render_target_cache_.GetPath() ==
                         RenderTargetCache::Path::kPixelShaderInterlock;
@@ -298,6 +313,42 @@ void PipelineCache::InitializeShaderStorage(
 
   // Create the pipelines.
   if (!pipeline_stored_descriptions.empty()) {
+    // The same burst uses RGB and RGBA variants. When only one was
+    // encountered, prepare the other from the same local translations.
+    // Never write speculative descriptions to the on-disk shader cache.
+    if (title_id == 0x534507D4u && blocking && !edram_rov_used) {
+      const size_t count = pipeline_stored_descriptions.size();
+      size_t effects = 0;
+      std::unordered_set<uint64_t> known;
+      for (const auto& p : pipeline_stored_descriptions) {
+        known.insert(p.description_hash);
+      }
+      for (size_t i = 0; i < count; ++i) {
+        auto alt = pipeline_stored_descriptions[i];
+        auto& desc = alt.description;
+        auto& rt = desc.render_targets[0];
+        if (!oc::RocketEffect(desc.pixel_shader_hash) || !rt.used ||
+            rt.src_blend != PipelineBlendFactor::kSrcAlpha ||
+            rt.dest_blend != PipelineBlendFactor::kOne ||
+            desc.depth_write || desc.resolution_scale_native ||
+            desc.host_msaa_samples != xenos::MsaaSamples::k1X ||
+            (rt.write_mask != 7 && rt.write_mask != 15)) continue;
+        ++effects;
+        rt.write_mask ^= 8;
+        alt.description_hash = XXH3_64bits(&desc, sizeof(desc));
+        if (known.insert(alt.description_hash).second) {
+          pipeline_stored_descriptions.push_back(alt);
+        }
+      }
+      XELOGI("CH effect warm-up cached={} extra={}", effects,
+             pipeline_stored_descriptions.size() - count);
+      std::stable_partition(pipeline_stored_descriptions.begin(),
+                            pipeline_stored_descriptions.end(),
+                            [](const auto& p) {
+                              return oc::RocketEffect(p.description.pixel_shader_hash);
+                            });
+    }
+
     uint64_t pipeline_creation_start_ = xe::Clock::QueryHostTickCount();
 
     // Launch additional creation threads to use all cores to create
@@ -322,6 +373,7 @@ void PipelineCache::InitializeShaderStorage(
       creation_threads_.push_back(std::move(creation_thread));
     }
 
+    oc::cached = uint32_t(pipeline_stored_descriptions.size());
     size_t pipelines_created = 0;
     size_t pipelines_already_exist = 0;
     size_t pipelines_vs_not_found = 0;
@@ -450,6 +502,10 @@ void PipelineCache::InitializeShaderStorage(
             bound_rts, pixel_shader->writes_color_targets(),
             pixel_shader->writes_depth());
       }
+      if (title_id == 0x534507D4u && blocking &&
+          oc::RocketEffect(pipeline_description.pixel_shader_hash)) {
+        new_pipeline->priority = 255;
+      }
       pipelines_.emplace(pipeline_stored_description.description_hash,
                          new_pipeline);
       COUNT_profile_set("gpu/pipeline_cache/pipelines", pipelines_.size());
@@ -465,6 +521,10 @@ void PipelineCache::InitializeShaderStorage(
         new_pipeline->state.store(
             CreateD3D12Pipeline(pipeline_runtime_description),
             std::memory_order_release);
+      }
+      if (creation_threads_.empty() && oc::warming.load()) {
+        if (!new_pipeline->state.load()) ++oc::failures;
+        ++oc::completed;
       }
       ++pipelines_created;
     }
@@ -543,6 +603,12 @@ void PipelineCache::InitializeShaderStorage(
   }
 
   shader_storage_title_id_ = title_id;
+  if (title_id == 0x534507D4u) {
+    XELOGI("CH pipeline overlap={} workers={} async={} protect={}",
+           cvars::opencombas_parallel_pipelines, creation_threads_.size(),
+           cvars::async_shader_compilation,
+           cvars::d3d12_chromehounds_wait_for_shaders);
+  }
 
   // Invoke completion callback if provided (for blocking mode or when no
   // background work was needed). For non-blocking mode with background work,
@@ -606,6 +672,25 @@ void PipelineCache::AwaitPipelineCompletion() {
   }
 }
 
+ID3D12PipelineState* PipelineCache::ResolveForReplay(void* handle,
+                                                       uint64_t frame) const {
+  auto* state = GetD3D12PipelineByHandle(handle);
+  if (state || !CanWaitAtReplay(handle)) return state;
+
+  // Never replay a protected draw with a placeholder, or wait on unrelated
+  // queued work. Publication of creation_pending=false follows the PSO store.
+  const auto start = std::chrono::steady_clock::now();
+  WaitForDrawPipeline(handle);
+  state = GetD3D12PipelineByHandle(handle);
+  const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now() - start).count();
+  ++oc::waits;
+  oc::wait_us += us;
+  XELOGI("CH pipeline replay frame={} us={} ready={}", frame, us, state != nullptr);
+  if (!state) XELOGE("CH pipeline unavailable at replay frame={}", frame);
+  return state;
+}
+
 ID3D12PipelineState* PipelineCache::AwaitD3D12PipelineByHandle(void* handle) {
   ID3D12PipelineState* pipeline = GetD3D12PipelineByHandle(handle);
   if (pipeline != nullptr) {
@@ -638,6 +723,7 @@ D3D12Shader* PipelineCache::LoadShader(xenos::ShaderType shader_type,
   D3D12Shader* shader =
       new D3D12Shader(shader_type, data_hash, host_address, dword_count);
   shaders_.emplace(data_hash, shader);
+  oc::shaders = uint32_t(shaders_.size());
   return shader;
 }
 
@@ -812,6 +898,13 @@ bool PipelineCache::ConfigurePipeline(
   bool use_async = cvars::async_shader_compilation &&
                    !creation_threads_.empty() && pixel_shader != nullptr;
 
+  // Determine all bindings here for this path. The driver can then compile
+  // multiple PSOs concurrently without changing any recorded root signature.
+  const bool parallel = use_async && shader_storage_title_id_ == 0x534507D4u &&
+                        cvars::opencombas_parallel_pipelines &&
+                        cvars::d3d12_chromehounds_wait_for_shaders;
+  const bool placeholder = use_async && !parallel;
+
   // Ensure VS ucode is analyzed (needed for description hash).
   if (!vertex_shader->shader().is_ucode_analyzed()) {
     vertex_shader->shader().AnalyzeUcode(ucode_disasm_buffer_);
@@ -819,7 +912,7 @@ bool PipelineCache::ConfigurePipeline(
 
   // For async mode, defer VS translation to background thread.
   // For sync mode, translate VS now on main thread.
-  if (!vertex_shader->is_translated() && !use_async) {
+  if (!vertex_shader->is_translated() && !placeholder) {
     if (!TranslateAnalyzedShader(*shader_translator_, *vertex_shader,
                                  dxbc_converter_, dxc_utils_, dxc_compiler_)) {
       XELOGE("Failed to translate the vertex shader!");
@@ -832,12 +925,12 @@ bool PipelineCache::ConfigurePipeline(
       storage_writer_.QueueShaderWrite(&vertex_shader->shader());
     }
   }
-  if (!use_async && !vertex_shader->is_valid()) {
+  if (!placeholder && !vertex_shader->is_valid()) {
     // Translation attempted previously, but not valid (sync mode only).
     return false;
   }
 
-  if (pixel_shader != nullptr && !use_async) {
+  if (pixel_shader != nullptr && !placeholder) {
     // Sync mode - must translate PS now on main thread.
     // No mutex needed - main thread translator is not shared with background
     // threads (they have their own translators).
@@ -871,7 +964,7 @@ bool PipelineCache::ConfigurePipeline(
           apply_polygon_offset_in_shader, zpd_total, viz_survey,
           bound_depth_and_color_render_target_bits,
           bound_depth_and_color_render_target_formats, runtime_description,
-          use_async)) {
+          placeholder)) {
     return false;
   }
   PipelineDescription& description = runtime_description.description;
@@ -903,9 +996,16 @@ bool PipelineCache::ConfigurePipeline(
   COUNT_profile_set("gpu/pipeline_cache/pipelines", pipelines_.size());
 
   if (use_async) {
+    if (parallel) {
+      XELOGI("CH pipeline queued PS={:016X} VS={:016X}",
+             description.pixel_shader_hash, description.vertex_shader_hash);
+    }
     // Queue for background thread.
-    new_pipeline->pending_vertex_shader = vertex_shader;
-    new_pipeline->pending_pixel_shader = pixel_shader;
+    new_pipeline->wait_at_replay = parallel;
+    if (placeholder) {
+      new_pipeline->pending_vertex_shader = vertex_shader;
+      new_pipeline->pending_pixel_shader = pixel_shader;
+    }
     // Calculate priority based on whether shader writes to visible RTs.
     if (pixel_shader) {
       uint32_t bound_rts = pipeline_util::GetBoundRTMaskFromNormalizedColorMask(
@@ -3421,8 +3521,16 @@ void PipelineCache::CreationThread(size_t thread_index) {
                                     /*handle_non_placeholder=*/true);
 
     // Create the D3D12 pipeline state object.
+    const auto compile_start = std::chrono::steady_clock::now();
     ID3D12PipelineState* new_state =
         CreateD3D12Pipeline(pipeline_to_create->description);
+    if (pipeline_to_create->wait_at_replay) {
+      const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - compile_start).count();
+      XELOGI("CH pipeline created PS={:016X} us={} ready={}",
+             pipeline_to_create->description.description.pixel_shader_hash,
+             us, new_state != nullptr);
+    }
 
     // Store the pipeline. If creation failed, state stays nullptr and draws
     // will be skipped.
@@ -3440,8 +3548,13 @@ void PipelineCache::CreationThread(size_t thread_index) {
                  : 0);
     }
 
+    if (oc::warming.load()) {
+      if (!new_state) ++oc::failures;
+      ++oc::completed;
+    }
     pipeline_to_create->creation_pending.store(false,
                                                std::memory_order_release);
+    pipeline_to_create->creation_pending.notify_all();
 
     // Pipeline created - the thread is not busy anymore, safe to set the
     // completion event if needed (at the next iteration, or in some other
@@ -3473,8 +3586,16 @@ void PipelineCache::CreateQueuedPipelinesOnProcessorThread() {
                                     /*use_try_claim=*/true,
                                     /*handle_non_placeholder=*/true);
 
+    const auto compile_start = std::chrono::steady_clock::now();
     ID3D12PipelineState* new_state =
         CreateD3D12Pipeline(pipeline_to_create->description);
+    if (pipeline_to_create->wait_at_replay) {
+      const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - compile_start).count();
+      XELOGI("CH pipeline created PS={:016X} us={} ready={}",
+             pipeline_to_create->description.description.pixel_shader_hash,
+             us, new_state != nullptr);
+    }
 
     // Store the pipeline. If creation failed, state stays nullptr.
     if (new_state != nullptr) {
@@ -3483,8 +3604,13 @@ void PipelineCache::CreateQueuedPipelinesOnProcessorThread() {
       XELOGW("ProcessorThread: Pipeline creation failed");
     }
 
+    if (oc::warming.load()) {
+      if (!new_state) ++oc::failures;
+      ++oc::completed;
+    }
     pipeline_to_create->creation_pending.store(false,
                                                std::memory_order_release);
+    pipeline_to_create->creation_pending.notify_all();
   }
 }
 

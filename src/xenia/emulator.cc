@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include "xenia/opencombas_stats.h"
 #include <ranges>
 
 #include "xenia/emulator.h"
@@ -72,6 +73,10 @@
 #elif XE_ARCH_ARM64
 #include "xenia/cpu/backend/a64/a64_backend.h"
 #endif  // XE_ARCH
+
+DEFINE_bool(opencombas_prewarm, false,
+            "Finish cached Chromehounds pipelines before starting the game.",
+            "GPU");
 
 DEFINE_double(time_scalar, 1.0,
               "Scalar used to speed or slow time (1x, 2x, 1/2x, etc).",
@@ -2048,12 +2053,23 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
     }
   }
 
-  // Initialize shader storage asynchronously - pipeline compilation happens in
-  // background while the game goes through its normal startup (loading screens,
-  // intro videos, etc.). With async_shader_compilation enabled, draws are
-  // skipped until pipelines are ready, so this is safe. By the time actual
-  // gameplay starts, most cached pipelines should be compiled.
-  if (graphics_system_) {
+  // A blocking load must finish before guest execution. Notify the UI from
+  // this thread outside the GPU fence to avoid a callback dependency.
+  if (graphics_system_ && cvars::opencombas_prewarm &&
+      title_id_.value() == 0x534507D4u) {
+    oc::completed = oc::cached = oc::failures = 0;
+    oc::warming = true;
+    on_shader_storage_initialization(true);
+    graphics_system_->InitializeShaderStorage(cache_root_, title_id_.value(),
+                                              true, nullptr);
+    oc::warming = false;
+    on_shader_storage_initialization(false);
+    XELOGI("OpenCombas warm-up: {} shaders, {} of {} pipeline jobs finished, {} failed",
+           oc::shaders.load(), oc::completed.load(), oc::cached.load(),
+           oc::failures.load());
+  } else if (graphics_system_) {
+    // Keep upstream asynchronous loading available for other titles.
+
     on_shader_storage_initialization(true);
     graphics_system_->InitializeShaderStorage(
         cache_root_, title_id_.value(), false,

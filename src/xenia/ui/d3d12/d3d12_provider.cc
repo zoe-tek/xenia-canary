@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include "xenia/opencombas_stats.h"
 #include "xenia/ui/d3d12/d3d12_provider.h"
 
 #include <cstdlib>
@@ -305,6 +306,7 @@ bool D3D12Provider::Initialize() {
     dxgi_factory->Release();
     return false;
   }
+  oc::vram_mb = uint32_t(adapter_desc.DedicatedVideoMemory >> 20);
   adapter_vendor_id_ = GpuVendorID(adapter_desc.VendorId);
   adapter_device_id_ = adapter_desc.DeviceId;
 

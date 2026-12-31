@@ -301,6 +301,16 @@ class ShaderStorageWriter {
       }
     }
 
+    // An update stream needs a positioning call between reading exactly
+    // the last record (no EOF flag) and appending. Truncation alone may
+    // leave the Windows CRT stream in read mode.
+    if (!xe::filesystem::Seek(pipeline_storage_file_, 0, SEEK_END)) {
+      XELOGE("Unable to position pipeline cache for appending");
+      fclose(pipeline_storage_file_);
+      pipeline_storage_file_ = nullptr;
+      return false;
+    }
+
     // Open shader storage file.
     auto shader_storage_file_path =
         GetShaderStorageFilePath(cache_root, title_id);
@@ -345,6 +355,18 @@ class ShaderStorageWriter {
         return false;
       }
     }
+    // An update stream needs a positioning call between reading exactly
+    // the last record (no EOF flag) and appending. Truncation alone may
+    // leave the Windows CRT stream in read mode.
+    if (!xe::filesystem::Seek(shader_storage_file_, 0, SEEK_END)) {
+      XELOGE("Unable to position shader cache for appending");
+      fclose(shader_storage_file_);
+      shader_storage_file_ = nullptr;
+      fclose(pipeline_storage_file_);
+      pipeline_storage_file_ = nullptr;
+      return false;
+    }
+
     XELOGI("Loaded {} shaders from storage", shaders_loaded);
 
     // Collect shader translations needed from pipeline descriptions.

@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include "xenia/opencombas_trial.h"
 #include "xenia/base/logging.h"
 #include "xenia/emulator.h"
 #include "xenia/hid/input.h"
@@ -152,6 +153,9 @@ dword_result_t XamInputGetState_entry(dword_t user_index, dword_t flags,
   }
 
   if (input_state && result == X_ERROR_SUCCESS) {
+    if (user_index == 0) {
+      oc::trial_exit.Poll((input_state->gamepad.buttons & hid::X_INPUT_GAMEPAD_BACK) != 0);
+    }
     if (auto patch = kernel_state()->xmp_volume_patch()) {
       patch->OnInputPoll(input_state->packet_number);
     }
