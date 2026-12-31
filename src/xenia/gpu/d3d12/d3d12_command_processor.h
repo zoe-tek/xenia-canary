@@ -38,6 +38,7 @@
 #include "xenia/gpu/xenos.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/user_module.h"
+#include "xenia/opencombas_pressure.h"
 #include "xenia/ui/d3d12/d3d12_descriptor_heap_pool.h"
 #include "xenia/ui/d3d12/d3d12_gpu_completion_timeline.h"
 #include "xenia/ui/d3d12/d3d12_provider.h"
@@ -620,6 +621,28 @@ class D3D12CommandProcessor final : public CommandProcessor {
   ID3D12GraphicsCommandList1* command_list_1_ = nullptr;
   ID3D12GraphicsCommandList2* command_list_2_ = nullptr;
   ID3D12GraphicsCommandList5* command_list_5_ = nullptr;
+
+  // Time the main D3D12 graphics queue on every sixth guest frame. Read
+  // timestamps only after the normal submission fence retires the slot.
+  static constexpr uint32_t kTimingSlots = 128;
+  ID3D12QueryHeap* timing_queries_ = nullptr;
+  ID3D12Resource* timing_readback_ = nullptr;
+  uint64_t* timing_ticks_ = nullptr;
+  uint64_t timing_hz_ = 0;
+  struct TimingSlot {
+    uint64_t submission;
+    uint64_t frame;
+    bool last;
+  };
+  TimingSlot timing_slots_[kTimingSlots] = {};
+  uint64_t timing_write_ = 0, timing_read_ = 0;
+  uint64_t timing_frame_ = 0, timing_frame_ticks_ = 0;
+  uint64_t timing_skip_frame_ = 0;
+  oc::FilterPressure filter_pressure_;
+  bool reduced_filter_ = false;
+  uint64_t last_effect_frame_ = 0;
+  void RetireTimings(uint64_t completed);
+  void ReleaseTimings();
   DeferredCommandList deferred_command_list_;
 
   // Should bindless textures and samplers be used - many times faster

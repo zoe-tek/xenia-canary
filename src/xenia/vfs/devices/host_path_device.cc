@@ -64,6 +64,8 @@ Entry* HostPathDevice::ResolvePath(const std::string_view path) {
   if (oc::active.load(std::memory_order_relaxed) &&
       path.starts_with("\\mapdata\\map\\m") && path != "\\mapdata\\map\\m00_000") {
     oc::trial_exit.Map(path);
+    // The campaign globe is reloaded both after combat and after a trial.
+    oc::world_map = path == "\\mapdata\\map\\m99_025";
     oc::garage_map = path == "\\mapdata\\map\\m99_016" ||
                      path == "\\mapdata\\map\\m99_026";
   }

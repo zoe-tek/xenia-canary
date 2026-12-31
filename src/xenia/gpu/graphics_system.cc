@@ -9,6 +9,9 @@
 
 #include "xenia/opencombas_stats.h"
 #include "xenia/gpu/graphics_system.h"
+#if XE_PLATFORM_WIN32
+#include "xenia/base/platform_win.h"
+#endif
 
 #include <charconv>
 #include <cstdlib>
@@ -549,6 +552,19 @@ void GraphicsSystem::MarkVblank() {
   DispatchInterruptCallback(0, 2);
 }
 
+static uint64_t ProcessCpuMicros() {
+#if XE_PLATFORM_WIN32
+  FILETIME created, exited, kernel, user;
+  if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) {
+    auto ticks = [](FILETIME t) {
+      return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime;
+    };
+    return (ticks(kernel) + ticks(user)) / 10;
+  }
+#endif
+  return 0;
+}
+
 void GraphicsSystem::OnGuestSwap() {
   const uint64_t now = Clock::QueryHostTickCount();
 
@@ -570,8 +586,12 @@ void GraphicsSystem::OnGuestSwap() {
       uint32_t swaps = 0, slow = 0;
     };
     static thread_local Sample sample;
+    static thread_local uint64_t last_cpu = 0;
     if (!previous_swap_ticks || !sample.start || now < sample.start) {
       sample = {now};
+      last_cpu = ProcessCpuMicros();
+      oc::gpu_samples = oc::gpu_us = oc::gpu_peak_us = 0;
+      oc::replay_us = oc::fence_us = oc::submits = 0;
     } else {
       const uint64_t interval = now - previous_swap_ticks;
       sample.peak = std::max(sample.peak, interval);
@@ -586,14 +606,35 @@ void GraphicsSystem::OnGuestSwap() {
       if (elapsed >= 2 * frame_rate_tick_frequency_) {
         const double ms_per_tick = 1000.0 / double(frame_rate_tick_frequency_);
         const double mean = double(elapsed) * ms_per_tick / sample.swaps;
+        const auto cpu = ProcessCpuMicros();
+        const auto gpu_samples = oc::gpu_samples.exchange(0);
+        const auto gpu_us = oc::gpu_us.exchange(0);
+        const double to_frame_ms = 0.001 / sample.swaps;
+        XELOGI(
+            "CH timing swaps={} cpu_core_ms={:.3f} replay_ms={:.3f} "
+            "fence_ms={:.3f} submits={} gpu_samples={} gpu_ms={:.3f} "
+            "gpu_peak_ms={:.3f}",
+            sample.swaps,
+            last_cpu && cpu >= last_cpu ? (cpu - last_cpu) * to_frame_ms : -1.0,
+            oc::replay_us.exchange(0) * to_frame_ms,
+            oc::fence_us.exchange(0) * to_frame_ms, oc::submits.exchange(0),
+            gpu_samples, gpu_samples ? 0.001 * gpu_us / gpu_samples : -1.0,
+            0.001 * oc::gpu_peak_us.exchange(0));
+        last_cpu = cpu;
         const int ping = oc::rtt.load();
-        XELOGI("CH perf scale={}x fps={:.2f} avg_ms={:.2f} max_ms={:.2f} "
-               "over50ms={} rtt_ms={} shaders={} waits_total={} wait_ms_total={:.2f} "
-               "garage_native={} effect_draws={} vrs_draws={}",
-               oc::scale.load(), 1000.0 / mean, mean, sample.peak * ms_per_tick,
-               sample.slow, ping < 0 ? std::string("NA") : std::to_string(ping),
-               oc::shaders.load(), oc::waits.load(), oc::wait_us.load() / 1000.0,
-               oc::garage_native.load(), oc::effect_draws.exchange(0), oc::coarse_draws.exchange(0));
+        XELOGI(
+            "CH perf scale={}x fps={:.2f} avg_ms={:.2f} max_ms={:.2f} "
+            "over50ms={} rtt_ms={} shaders={} waits_total={} "
+            "wait_ms_total={:.2f} "
+            "garage_native={} effect_draws={} vrs_draws={} effective_scale={}x "
+            "globe={}",
+            oc::scale.load(), 1000.0 / mean, mean, sample.peak * ms_per_tick,
+            sample.slow, ping < 0 ? std::string("NA") : std::to_string(ping),
+            oc::shaders.load(), oc::waits.load(), oc::wait_us.load() / 1000.0,
+            oc::garage_native.load(), oc::effect_draws.exchange(0),
+            oc::coarse_draws.exchange(0),
+            oc::garage_native.load() ? 1u : oc::scale.load(),
+            oc::world_map.load());
         sample = {now};
       }
     }

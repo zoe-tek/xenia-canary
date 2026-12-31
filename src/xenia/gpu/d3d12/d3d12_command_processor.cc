@@ -34,9 +34,24 @@
 #include "xenia/ui/d3d12/d3d12_presenter.h"
 #include "xenia/ui/d3d12/d3d12_util.h"
 
+DECLARE_bool(opencombas_log_performance);
+
+// Bridge gaps between rocket volleys. The recovery threshold can restore full
+// filtering earlier, and entering the garage or globe always clears the window.
+static constexpr uint64_t kEffectWindowFrames = 480;
+DEFINE_int32(opencombas_effect_budget_us, 15000,
+             "Ultra GPU budget for adaptive texture filtering during effects. "
+             "Zero disables. No change to resolution or guest filtering.",
+             "D3D12");
+DEFINE_bool(opencombas_gpu_timing, true,
+            "Sample completed D3D12 command lists for Chromehounds.", "D3D12");
 DEFINE_bool(opencombas_garage_snapshots, true,
             "Keep large native garage resolve snapshots on the GPU until a guest read.", "D3D12");
 
+DEFINE_bool(
+    opencombas_native_globe, true,
+    "Use native rendering for the Chromehounds campaign globe on Ultra.",
+    "D3D12");
 DEFINE_bool(opencombas_native_lobby, true,
             "Use native surfaces during Ultra multiplayer deployment.", "D3D12");
 DEFINE_bool(opencombas_native_garage, true,
@@ -853,6 +868,33 @@ bool D3D12CommandProcessor::SetupContext() {
   command_list_->QueryInterface(IID_PPV_ARGS(&command_list_1_));
   command_list_->QueryInterface(IID_PPV_ARGS(&command_list_2_));
 
+  if (cvars::opencombas_gpu_timing &&
+      (cvars::opencombas_log_performance ||
+       cvars::opencombas_effect_budget_us > 0)) {
+    D3D12_QUERY_HEAP_DESC q = {};
+    q.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    q.Count = 2 * kTimingSlots;
+    D3D12_RESOURCE_DESC buffer;
+    ui::d3d12::util::FillBufferResourceDesc(buffer, q.Count * sizeof(uint64_t),
+                                            D3D12_RESOURCE_FLAG_NONE);
+    void* data = nullptr;
+    if (SUCCEEDED(
+            provider.GetDirectQueue()->GetTimestampFrequency(&timing_hz_)) &&
+        timing_hz_ &&
+        SUCCEEDED(
+            device->CreateQueryHeap(&q, IID_PPV_ARGS(&timing_queries_))) &&
+        SUCCEEDED(device->CreateCommittedResource(
+            &ui::d3d12::util::kHeapPropertiesReadback, D3D12_HEAP_FLAG_NONE,
+            &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+            IID_PPV_ARGS(&timing_readback_))) &&
+        SUCCEEDED(timing_readback_->Map(0, nullptr, &data))) {
+      timing_ticks_ = static_cast<uint64_t*>(data);
+      XELOGI("CH GPU timestamps enabled hz={}", timing_hz_);
+    } else {
+      ReleaseTimings();
+      XELOGW("CH GPU timestamps unavailable");
+    }
+  }
   D3D12_FEATURE_DATA_D3D12_OPTIONS6 oc_options{};
   device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, &oc_options, sizeof(oc_options));
   if (oc_options.VariableShadingRateTier >= D3D12_VARIABLE_SHADING_RATE_TIER_1) {
@@ -1824,6 +1866,7 @@ void D3D12CommandProcessor::ShutdownContext() {
   deferred_command_list_.Reset();
   ui::d3d12::util::ReleaseAndNull(command_list_1_);
   ui::d3d12::util::ReleaseAndNull(command_list_2_);
+  ReleaseTimings();
   ui::d3d12::util::ReleaseAndNull(command_list_5_);
   ui::d3d12::util::ReleaseAndNull(command_list_);
   ClearCommandAllocatorCache();
@@ -3285,6 +3328,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     if (blend.color_srcblend == xenos::BlendFactor::kSrcAlpha &&
         blend.color_destblend == xenos::BlendFactor::kOne &&
         blend.color_comb_fcn == xenos::BlendOp::kAdd) {
+      last_effect_frame_ = frame_current_;
       ++oc::effect_draws;
       coarse = command_list_5_ && cvars::opencombas_effect_vrs;
       if (coarse) ++oc::coarse_draws;
@@ -3776,6 +3820,58 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
   return true;
 }
 
+void D3D12CommandProcessor::ReleaseTimings() {
+  if (timing_ticks_) {
+    const D3D12_RANGE no_writes = {};
+    timing_readback_->Unmap(0, &no_writes);
+    timing_ticks_ = nullptr;
+  }
+  ui::d3d12::util::ReleaseAndNull(timing_readback_);
+  ui::d3d12::util::ReleaseAndNull(timing_queries_);
+  timing_write_ = timing_read_ = timing_frame_ = timing_frame_ticks_ = 0;
+  timing_skip_frame_ = last_effect_frame_ = 0;
+  reduced_filter_ = false;
+  filter_pressure_ = {};
+}
+
+void D3D12CommandProcessor::RetireTimings(uint64_t completed) {
+  while (timing_read_ < timing_write_) {
+    const uint32_t index = uint32_t(timing_read_ % kTimingSlots);
+    const auto& slot = timing_slots_[index];
+    if (slot.submission > completed) {
+      break;
+    }
+    ++timing_read_;
+    if (timing_frame_ != slot.frame) {
+      timing_frame_ = slot.frame;
+      timing_frame_ticks_ = 0;
+    }
+    uint64_t start = timing_ticks_[index * 2];
+    uint64_t end = timing_ticks_[index * 2 + 1];
+    if (end >= start) {
+      timing_frame_ticks_ += end - start;
+    }
+    if (slot.last && timing_frame_ticks_) {
+      uint64_t us =
+          uint64_t(double(timing_frame_ticks_) * 1000000.0 / timing_hz_);
+      if (cvars::opencombas_log_performance) {
+        oc::gpu_us += us;
+        ++oc::gpu_samples;
+        if (us > oc::gpu_peak_us.load()) {
+          oc::gpu_peak_us = us;
+        }
+      }
+      if (cvars::opencombas_effect_budget_us > 0) {
+        filter_pressure_.Sample(
+            slot.frame, us,
+            std::clamp<int32_t>(cvars::opencombas_effect_budget_us, 8000,
+                                33000));
+      }
+      timing_frame_ticks_ = 0;
+    }
+  }
+}
+
 void D3D12CommandProcessor::CheckSubmissionCompletion(
     uint64_t await_submission) {
   if (await_submission >= GetCurrentSubmission()) {
@@ -3804,7 +3900,19 @@ void D3D12CommandProcessor::CheckSubmissionCompletion(
     await_submission = GetCurrentSubmission() - 1;
   }
 
+  const bool measure_wait = cvars::opencombas_log_performance &&
+                            await_submission > GetCompletedSubmission() &&
+                            oc::active.load();
+  const auto before_wait = measure_wait
+                               ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
   completion_timeline_->AwaitSubmissionAndUpdateCompleted(await_submission);
+  if (measure_wait) {
+    oc::fence_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - before_wait)
+                        .count();
+  }
+  RetireTimings(GetCompletedSubmission());
 
   const uint64_t completed_submission = GetCompletedSubmission();
 
@@ -3979,14 +4087,38 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
   if (is_opening_frame) {
     frame_open_ = true;
     const bool lobby = cvars::opencombas_native_lobby && oc::match.lobby.load();
-    const bool garage = oc::active.load() &&
-        (lobby || (cvars::opencombas_native_garage && oc::garage_map.load())) &&
-        render_target_cache_->GetPath() == RenderTargetCache::Path::kHostRenderTargets &&
+    const bool globe = cvars::opencombas_native_globe && oc::world_map.load();
+    const bool garage =
+        oc::active.load() &&
+        (globe || lobby ||
+         (cvars::opencombas_native_garage && oc::garage_map.load())) &&
+        render_target_cache_->GetPath() ==
+            RenderTargetCache::Path::kHostRenderTargets &&
         texture_cache_->draw_resolution_scale_x() == 3 &&
         texture_cache_->draw_resolution_scale_y() == 3;
     render_target_cache_->SetGarageNative(garage);
+    // Enable only around confirmed Ultra effects. Timeout restores the user's
+    // override even if GPU timing samples stop or the scene changes.
+    if (garage) {
+      last_effect_frame_ = 0;
+    }
+    const bool reduced = filter_pressure_.ForFrame(
+        frame_current_,
+        timing_ticks_ && cvars::opencombas_effect_budget_us > 0 &&
+            cvars::anisotropic_override == 5 && oc::active.load() &&
+            last_effect_frame_ &&
+            frame_current_ - last_effect_frame_ <= kEffectWindowFrames);
+    if (reduced_filter_ != reduced) {
+      reduced_filter_ = reduced;
+      texture_cache_->SetReducedFilter(reduced);
+      if (cvars::opencombas_log_performance) {
+        XELOGI("CH adaptive filtering reduced={} frame={} budget_us={}",
+               reduced, frame_current_, cvars::opencombas_effect_budget_us);
+      }
+    }
     if (oc::garage_native.exchange(garage) != garage) {
-      XELOGI("CH garage native={} frame={} lobby={}", garage, frame_current_, lobby);
+      XELOGI("CH garage native={} frame={} lobby={} globe={}", garage,
+             frame_current_, lobby, globe);
     }
 
     if ((frame_current_ % 120 == 0 || !garage) && garage_snapshots_) {
@@ -4136,11 +4268,46 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
         command_allocator_writable_first_->command_allocator;
     command_allocator->Reset();
     command_list_->Reset(command_allocator, nullptr);
+    const bool measure = cvars::opencombas_log_performance && oc::active.load();
+    const auto replay_start = measure ? std::chrono::steady_clock::now()
+                                      : std::chrono::steady_clock::time_point{};
+    // Skip the whole sample if GPU work is backlogged. Never stall for metrics.
+    if (timing_write_ - timing_read_ == kTimingSlots) {
+      timing_skip_frame_ = frame_current_;
+    }
+    const bool sample =
+        timing_ticks_ && frame_open_ &&
+        (measure ||
+         (last_effect_frame_ && cvars::opencombas_effect_budget_us > 0 &&
+          frame_current_ - last_effect_frame_ <= kEffectWindowFrames &&
+          oc::active.load())) &&
+        frame_current_ % 6 == 0 && timing_skip_frame_ != frame_current_;
+    const uint32_t index = uint32_t(timing_write_ % kTimingSlots);
+    if (sample) {
+      command_list_->EndQuery(timing_queries_, D3D12_QUERY_TYPE_TIMESTAMP,
+                              index * 2);
+    }
     deferred_command_list_.Execute(command_list_, command_list_1_,
                                    command_list_2_, command_list_5_);
+    if (sample) {
+      command_list_->EndQuery(timing_queries_, D3D12_QUERY_TYPE_TIMESTAMP,
+                              index * 2 + 1);
+      command_list_->ResolveQueryData(timing_queries_,
+                                      D3D12_QUERY_TYPE_TIMESTAMP, index * 2, 2,
+                                      timing_readback_, index * 16);
+      timing_slots_[index] = {GetCurrentSubmission(), frame_current_,
+                              is_closing_frame};
+      ++timing_write_;
+    }
     command_list_->Close();
     ID3D12CommandList* execute_command_lists[] = {command_list_};
     direct_queue->ExecuteCommandLists(1, execute_command_lists);
+    if (measure) {
+      ++oc::submits;
+      oc::replay_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - replay_start)
+                           .count();
+    }
     command_allocator_writable_first_->last_usage_submission =
         GetCurrentSubmission();
     if (command_allocator_submitted_last_) {
