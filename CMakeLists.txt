@@ -188,18 +188,13 @@ if(MSVC)
   if(CMAKE_CXX_COMPILER_LAUNCHER)
     add_compile_options($<$<CONFIG:Release>:/Z7>)
   else()
-    add_compile_options($<$<CONFIG:Release>:/Zi>)
   endif()
-  add_link_options($<$<CONFIG:Release>:/DEBUG>)     # Emit .pdb for the linked binary
   add_link_options($<$<CONFIG:Release>:/OPT:REF>)   # Remove unreferenced functions/data
   add_link_options($<$<CONFIG:Release>:/OPT:ICF>)   # Fold identical COMDATs
   # Replace /Ob2 with /Ob3 in CMake's default Release flags
   string(REPLACE "/Ob2" "/Ob3" CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}")
   string(REPLACE "/Ob2" "/Ob3" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
   # Link-time optimization (whole program optimization)
-  add_compile_options($<$<CONFIG:Release>:/GL>)
-  add_link_options($<$<CONFIG:Release>:/LTCG>)
-  set(CMAKE_STATIC_LINKER_FLAGS_RELEASE "${CMAKE_STATIC_LINKER_FLAGS_RELEASE} /LTCG")
 
 else()
   # GCC/Clang (Linux)

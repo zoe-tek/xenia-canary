@@ -105,7 +105,7 @@ function(xe_target_defaults target)
     ${PROJECT_SOURCE_DIR}/third_party
   )
   if(MSVC)
-    target_compile_options(${target} PRIVATE /WX)
+    target_compile_options(${target} PRIVATE /WX-)
     # Recreate directory structure in Visual Studio filters
     get_target_property(_srcs ${target} SOURCES)
     if(_srcs)

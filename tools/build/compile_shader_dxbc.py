@@ -106,8 +106,10 @@ def main():
             input_path,
         ])
 
+    if sys.platform != "win32":
+        compiler_args = [("Z:" + a.replace("/", chr(92))) if a.startswith("/home/") and a != fxc else a for a in compiler_args]
     result = subprocess.run(compiler_args, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.PIPE)
+                            stderr=None)
     if result.returncode != 0:
         print(f"ERROR: failed to compile DXBC shader: {src_name}", file=sys.stderr)
         if result.stderr:
