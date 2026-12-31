@@ -1887,7 +1887,8 @@ X_HRESULT XLiveBaseApp::XStorageUploadFromMemory(uint32_t buffer_ptr) {
     }
   }
 
-  if (!route_backend || result == X_E_FAIL) {
+  const bool local_write = !route_backend || result == X_E_FAIL;
+  if (local_write) {
     const std::string symlink_upload_file_path =
         ConvertGuestServerPathToHostSymlinkPath(guest_upload_file_path);
 
@@ -1912,6 +1913,11 @@ X_HRESULT XLiveBaseApp::XStorageUploadFromMemory(uint32_t buffer_ptr) {
             {upload_buffer.data(), unmarshaller.BufferSize()}, 0,
             &bytes_written);
 
+        if (result == X_E_SUCCESS && bytes_written != unmarshaller.BufferSize()) {
+          XELOGE("XStorage local short write: {} of {} bytes", bytes_written,
+                 unmarshaller.BufferSize());
+          result = X_E_FAIL;
+        }
         // Update the size of the entry for XStorageDownloadToMemory
         upload_file->entry()->update();
 
@@ -1922,13 +1928,15 @@ X_HRESULT XLiveBaseApp::XStorageUploadFromMemory(uint32_t buffer_ptr) {
 
   switch (result) {
     case X_E_SUCCESS:
-      XELOGI("{}: Uploaded {}", __func__, filename);
+      XELOGI("{}: {} {}", __func__, local_write ? "Saved locally" : "Uploaded",
+             filename);
       break;
     case X_ONLINE_S_STORAGE_FILE_NOT_MODIFIED:
       XELOGI("{}: Uploaded {} (Not Modified)", __func__, filename);
       break;
     case X_E_FAIL:
-      XELOGI("{}: Uploading {} failed with error {:08X}", __func__, filename,
+    default:
+      XELOGE("{}: Saving {} failed with error {:08X}", __func__, filename,
              result);
       break;
   }
@@ -1961,9 +1969,12 @@ X_HRESULT XLiveBaseApp::XStorageBuildServerPath(uint32_t buffer_ptr) {
       return X_E_INVALIDARG;
     }
   } else {
-    xuid = kernel_state_->xam_state()
-               ->GetUserProfile(args->user_index.get())
-               ->GetOnlineXUID();
+    const auto profile =
+        kernel_state_->xam_state()->GetUserProfile(args->user_index.get());
+    if (!profile) {
+      return X_E_NO_SUCH_USER;
+    }
+    xuid = profile->GetOnlineXUID();
   }
 
   if (!args->server_path_length_ptr) {
