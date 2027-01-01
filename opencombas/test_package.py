@@ -9,7 +9,7 @@ from package import package
 
 
 class PackageTest(unittest.TestCase):
-    def test_tracked_patch_only(self):
+    def test_portable_defaults_and_tracked_patch(self):
         root = Path(__file__).resolve().parent.parent
         name = "534507D4  - Chromehounds.patch.toml"
         expected = (root / "resources" / "patches" / name).read_bytes()
@@ -21,9 +21,11 @@ class PackageTest(unittest.TestCase):
             (base / "patches" / name).write_bytes(b"local override")
             dest = base / "Graphics7"
             package(exe, dest)
+            self.assertEqual((dest / "Preset.txt").read_text().strip(), "balanced")
             relative = "xenia/patches/" + name
             self.assertEqual((dest / relative).read_bytes(), expected)
             with zipfile.ZipFile(base / "Graphics7.zip") as archive:
+                self.assertEqual(archive.read("Graphics7/Preset.txt").strip(), b"balanced")
                 packaged = archive.read("Graphics7/" + relative)
                 self.assertEqual(packaged, expected)
                 # The three offsets belong to the prototype. An updated game
