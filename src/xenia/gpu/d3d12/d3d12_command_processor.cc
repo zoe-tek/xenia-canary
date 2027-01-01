@@ -50,12 +50,12 @@ DEFINE_bool(opencombas_garage_snapshots, true,
 
 DEFINE_bool(
     opencombas_native_globe, true,
-    "Use native rendering for the Chromehounds campaign globe on Ultra.",
+    "Use native rendering for the Chromehounds campaign globe on Quality and Ultra.",
     "D3D12");
 DEFINE_bool(opencombas_native_lobby, true,
-            "Use native surfaces during Ultra multiplayer deployment.", "D3D12");
+            "Use native surfaces during Quality and Ultra multiplayer deployment.", "D3D12");
 DEFINE_bool(opencombas_native_garage, true,
-            "Render Chromehounds garage surfaces up to 1920 wide at native resolution on Ultra.", "D3D12");
+            "Render Chromehounds garage surfaces up to 1920 wide at native resolution on Quality and Ultra.", "D3D12");
 DEFINE_bool(opencombas_effect_vrs, true,
             "Use 2x2 variable rate shading for selected additive Chromehounds effects on Ultra.", "D3D12");
 
@@ -4088,14 +4088,15 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     frame_open_ = true;
     const bool lobby = cvars::opencombas_native_lobby && oc::match.lobby.load();
     const bool globe = cvars::opencombas_native_globe && oc::world_map.load();
+    const auto scale = texture_cache_->draw_resolution_scale_x();
     const bool garage =
         oc::active.load() &&
         (globe || lobby ||
          (cvars::opencombas_native_garage && oc::garage_map.load())) &&
         render_target_cache_->GetPath() ==
             RenderTargetCache::Path::kHostRenderTargets &&
-        texture_cache_->draw_resolution_scale_x() == 3 &&
-        texture_cache_->draw_resolution_scale_y() == 3;
+        (scale == 2 || scale == 3) &&
+        texture_cache_->draw_resolution_scale_y() == scale;
     render_target_cache_->SetGarageNative(garage);
     // Enable only around confirmed Ultra effects. Timeout restores the user's
     // override even if GPU timing samples stop or the scene changes.
