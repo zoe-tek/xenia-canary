@@ -268,7 +268,7 @@ void PipelineCache::InitializeShaderStorage(
   oc::waits = 0;
   oc::wait_us = 0;
   oc::match.Reset();
-  oc::garage_map = oc::garage_native = false;
+  oc::world_map = oc::garage_map = oc::garage_native = false;
   oc::effect_draws = oc::coarse_draws = 0;
   oc::shaders = uint32_t(shaders_.size());
 
@@ -291,6 +291,20 @@ void PipelineCache::InitializeShaderStorage(
   uint32_t storage_index = storage_writer_.storage_index() + 1;
 
   std::vector<PipelineStoredDescription> pipeline_stored_descriptions;
+  // These two local shader pairs stalled during the Graphics6 field run.
+  // Only derive descriptors from the player's own cache, and only if both
+  // shaders have previously been used together. No game bytecode is shipped.
+  constexpr uint64_t kFieldVS = 0xC8E4136AE05EB09Dull;
+  constexpr uint64_t kFieldPS = 0x4709078E6F476306ull;
+  // Exact XPso description hashes (RTV). Require the original render state
+  // and validate the generated result too, so new formats fail closed.
+  constexpr uint64_t kFieldSource = 0xBE33177B5BD0209Full;
+  constexpr uint64_t kBlendSource = 0x1DCCE3C7658D4158ull;
+  constexpr uint64_t kFieldTarget = 0x6EBA649C930DC3C9ull;
+  constexpr uint64_t kBlendTarget = 0xDF30224B35CD4343ull;
+  const bool field_warmup = title_id == 0x534507D4u && blocking &&
+                            !edram_rov_used && cvars::opencombas_combat_prewarm;
+  size_t field_added = 0;
   if (!storage_writer_.InitializeShaderStorage(
           cache_root, title_id, pipeline_config,
           // Shader load callback.
@@ -305,9 +319,64 @@ void PipelineCache::InitializeShaderStorage(
             return true;
           },
           // Shader translate callback.
-          [this, edram_rov_used](const std::set<std::pair<uint64_t, uint64_t>>
-                                     & translations_needed) {
-            TranslateShadersForStorage(translations_needed, edram_rov_used);
+          [&](const std::set<std::pair<uint64_t, uint64_t>>& needed) {
+            if (!field_warmup) {
+              TranslateShadersForStorage(needed, edram_rov_used);
+              return;
+            }
+            auto translations = needed;
+            auto& descriptions = pipeline_stored_descriptions;
+            std::unordered_set<uint64_t> known;
+            bool has_pair = false;
+            const PipelineStoredDescription* field = nullptr;
+            const PipelineStoredDescription* blend = nullptr;
+            for (const auto& p : descriptions) {
+              known.insert(p.description_hash);
+              const auto& d = p.description;
+              if (d.vertex_shader_hash == kFieldVS &&
+                  d.pixel_shader_hash == kFieldPS &&
+                  d.vertex_shader_modification == 0x7F) {
+                has_pair = true;
+              }
+              if (p.description_hash == kFieldSource) {
+                field = &p;
+              }
+              if (p.description_hash == kBlendSource) {
+                blend = &p;
+              }
+            }
+            // Make copies before appending; push_back can invalidate pointers.
+            std::vector<PipelineStoredDescription> candidates;
+            if (field && has_pair) {
+              candidates.push_back(*field);
+              candidates.back().description.vertex_shader_hash = kFieldVS;
+            }
+            if (blend) {
+              candidates.push_back(*blend);
+              auto& rt = candidates.back().description.render_targets[0];
+              rt.src_blend = rt.src_blend_alpha =
+                  PipelineBlendFactor::kSrcAlpha;
+              rt.dest_blend = rt.dest_blend_alpha =
+                  PipelineBlendFactor::kInvSrcAlpha;
+            }
+            for (auto& p : candidates) {
+              const auto& d = p.description;
+              p.description_hash = XXH3_64bits(&d, sizeof(d));
+              if (p.description_hash != kFieldTarget &&
+                  p.description_hash != kBlendTarget) {
+                continue;
+              }
+              if (!known.insert(p.description_hash).second) {
+                continue;
+              }
+              translations.emplace(d.vertex_shader_hash,
+                                   d.vertex_shader_modification);
+              descriptions.push_back(p);
+              ++field_added;
+            }
+            XELOGI("CH field warm-up candidates={} additional={}",
+                   candidates.size(), field_added);
+            TranslateShadersForStorage(translations, edram_rov_used);
           },
           pipeline_stored_descriptions)) {
     return;

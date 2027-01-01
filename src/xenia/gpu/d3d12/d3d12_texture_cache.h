@@ -122,6 +122,7 @@ class D3D12TextureCache final : public TextureCache {
       D3D12_CPU_DESCRIPTOR_HANDLE handle);
   uint32_t GetActiveTextureBindlessSRVIndex(
       const D3D12Shader::TextureBinding& host_shader_binding);
+  void SetReducedFilter(bool reduced) { reduced_filter_ = reduced; }
   void PrefetchSamplerParameters(
       const D3D12Shader::SamplerBinding& binding) const;
   SamplerParameters GetSamplerParameters(
@@ -563,6 +564,7 @@ class D3D12TextureCache final : public TextureCache {
   void UpdateTextureBindingsImpl(uint32_t fetch_constant_mask) override;
 
  private:
+  bool reduced_filter_ = false;
   static constexpr uint32_t kLoadGuestXThreadsPerGroupLog2 = 2;
   static constexpr uint32_t kLoadGuestYBlocksPerGroupLog2 = 5;
 

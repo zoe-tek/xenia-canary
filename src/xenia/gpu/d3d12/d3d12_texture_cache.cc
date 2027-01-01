@@ -833,7 +833,12 @@ D3D12TextureCache::SamplerParameters D3D12TextureCache::GetSamplerParameters(
   if (cvars::anisotropic_override > -1 && cvars::anisotropic_override < 6 &&
       has_mips && !mip_base_map && min_mag_linear &&
       mip_filter_bilinear_or_trilinear) {
-    aniso_filter = xenos::AnisoFilter(cvars::anisotropic_override);
+    // Only relax an enhanced Ultra override. Preserve higher guest requests.
+    if (reduced_filter_ && cvars::anisotropic_override == 5) {
+      aniso_filter = std::max(aniso_filter, xenos::AnisoFilter::kMax_4_1);
+    } else {
+      aniso_filter = xenos::AnisoFilter(cvars::anisotropic_override);
+    }
   }
   aniso_filter = std::min(aniso_filter, xenos::AnisoFilter::kMax_16_1);
   parameters.aniso_filter = aniso_filter;

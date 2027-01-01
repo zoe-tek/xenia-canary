@@ -1,9 +1,29 @@
-OpenCombas v15 Graphics Test 6
+OpenCombas v15 Graphics Test 7
 Windows x64  |  Linux via Proton Experimental
 
+GRAPHICS7
+Quality and Ultra use native resolution for the campaign map.
+Combat returns to 2X on Quality and 3X on Ultra.
+Set opencombas_native_globe to false under [D3D12] for a comparison.
+Full readback and the existing garage shader waits remain enabled.
+
+At startup, "CH field warm-up" reports up to two extra field pipelines
+derived from your own shader cache. Zero additions can mean that the
+variants are already cached or that the source shaders are missing.
+
+On Ultra, three GPU samples at or above 15 ms during rocket effects
+can temporarily relax forced 16x anisotropic filtering to 4x. Textures
+requesting more keep the game's setting. Resolution stays at 3X.
+Set opencombas_effect_budget_us to 0 in [D3D12] to keep 16x forced.
+Disabling opencombas_gpu_timing also disables adaptive filtering.
+
+The client reuses idle API connections for war.opencombas.org. Disable
+opencombas_http_reuse under [Live] to open a new connection each time.
+"CH http" logs timings for requests. Peer RTT is a separate measurement.
+
 MULTIPLAYER TEST
-Ultra keeps large garage surfaces at native resolution while the match
-lobby previews the field map. Check for 1X in the lobby and 3X in combat.
+Quality and Ultra keep large garage surfaces at native resolution while the match
+lobby previews the field map. Check for 1X in the lobby and 2X or 3X in combat.
 The log should show "CH deployment lobby opened" and "CH garage native".
 Set opencombas_native_lobby to false in [D3D12] for a comparison.
 
@@ -18,9 +38,9 @@ restore the original waits set opencombas_quick_match_return to false
 in [GPU]. Restart the client after changing any of these settings.
 
 GARAGE AND TRIAL RETURN
-Ultra uses native resolution for garage surfaces up to 1920 pixels wide,
+Quality and Ultra use native resolution for garage surfaces up to 1920 pixels wide,
 including the 1920 x 960 depth pass. This trades shadow resolution for
-speed. Look for 1X on entering the garage and 3X in the trial. The scale
+speed. Look for 1X on entering the garage and 2X or 3X in the trial. The scale
 in CH perf is the configured scale after hardware limits. garage_native
 shows the temporary override. Check the wheels and cockpit before Change.
 
@@ -29,7 +49,7 @@ in GPU memory until a guest CPU access. The pool is limited to 256 MiB.
 Small targets and frequently read surfaces keep the regular path. Check
 "CH garage snapshots" in xenia.log. To compare, set
 opencombas_garage_snapshots = false in [D3D12] and restart.
-Set opencombas_native_garage = false to keep the normal Ultra scale.
+Set opencombas_native_garage = false to keep the normal preset scale.
 
 Hold Back (Select) as usual to end the multiplayer garage trial. After
 the countdown the game normally requests two fixed 200 ms delays. This
@@ -76,7 +96,7 @@ Preset.txt and takes effect the next time you start via a launcher. On Linux ./M
   ultra         3x   bilinear     16x anisotropic filtering
 FSR is spatial upscaling when the window is larger than the game output.
 At 1:1 it can sharpen instead. Quality and Ultra scale large render targets
-and leave aligned pitches up to 640 pixels at 1x. Ultra also uses the garage setting above. Both use host RTV targets.
+and leave aligned pitches up to 640 pixels at 1x. Both use the garage setting above and host RTV targets.
 The launcher requests a scale. Hardware limits can reduce it. The additional
 guard caps scale at 1x below 6 GiB dedicated VRAM or without tiled resources,
 and 2x below 12 GiB. These conservative thresholds do not guarantee speed.

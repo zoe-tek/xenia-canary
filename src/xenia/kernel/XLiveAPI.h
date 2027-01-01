@@ -316,6 +316,9 @@ class XLiveAPI {
   static void CacheRemotePeerMac(uint32_t inaOnline, uint64_t mac);
 
  private:
+  struct HttpPool;
+  std::unique_ptr<HttpPool> http_pool_;
+
   // Bring up / tear down the GNS transport + signaling backend (Phase 5). Tied
   // to netplay lifecycle: StartGNS from Init() once online, StopGNS from the
   // destructor. No-ops unless the `gns` cvar is set.

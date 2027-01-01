@@ -38,6 +38,17 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
       reinterpret_cast<const uintmax_t*>(command_stream_.data());
   size_t stream_remaining = command_stream_.size() / sizeof(uintmax_t);
   ID3D12PipelineState* current_pipeline_state = nullptr;
+  // Reset starts at 1x1. Adjacent smoke draws are recorded as pairs of
+  // enable/disable commands. Only issue a change at the next real draw.
+  bool want_coarse = false, applied_coarse = false;
+  auto apply_shading_rate = [&] {
+    if (want_coarse != applied_coarse && command_list_5) {
+      command_list_5->RSSetShadingRate(
+          want_coarse ? D3D12_SHADING_RATE_2X2 : D3D12_SHADING_RATE_1X1,
+          nullptr);
+      applied_coarse = want_coarse;
+    }
+  };
   while (stream_remaining != 0) {
     const CommandHeader& header =
         *reinterpret_cast<const CommandHeader*>(stream);
@@ -105,6 +116,7 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
           auto& args =
               *reinterpret_cast<const D3DDrawIndexedInstancedArguments*>(
                   stream);
+          apply_shading_rate();
           command_list->DrawIndexedInstanced(
               args.index_count_per_instance, args.instance_count,
               args.start_index_location, args.base_vertex_location,
@@ -115,6 +127,7 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
         if (current_pipeline_state != nullptr) {
           auto& args =
               *reinterpret_cast<const D3DDrawInstancedArguments*>(stream);
+          apply_shading_rate();
           command_list->DrawInstanced(
               args.vertex_count_per_instance, args.instance_count,
               args.start_vertex_location, args.start_instance_location);
@@ -139,12 +152,7 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
       } break;
       case Command::kCoarseShading:
       case Command::kFullShading:
-        if (command_list_5) {
-          command_list_5->RSSetShadingRate(
-              header.command == Command::kCoarseShading
-                  ? D3D12_SHADING_RATE_2X2 : D3D12_SHADING_RATE_1X1,
-              nullptr);
-        }
+        want_coarse = header.command == Command::kCoarseShading;
         break;
       case Command::kD3DSetPredication: {
         auto& args =

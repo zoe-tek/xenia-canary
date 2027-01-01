@@ -17,6 +17,11 @@
 // clang-format on
 
 #include <algorithm>
+#include <array>
+#include <string_view>
+#include <utility>
+
+#include "xenia/opencombas_stats.h"
 
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
@@ -29,6 +34,10 @@
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/friends_util.h"
+
+DECLARE_bool(opencombas_log_performance);
+DEFINE_bool(opencombas_http_reuse, true,
+            "Reuse idle OpenCombas API connections for Chromehounds.", "Live");
 
 DEFINE_string(api_address, "192.168.0.1:36000/",
               "Xenia Server Address e.g. IP:PORT", "Live");
@@ -101,7 +110,136 @@ using namespace rapidjson;
 namespace xe {
 namespace kernel {
 
-XLiveAPI::XLiveAPI() {}
+// One cache per XLive client. Each request exclusively owns its handle until
+// completion. Keep server ordering synchronous, especially leave -> delete.
+// Reset all request options (body, callback, headers and timeout) between
+// transfers. libcurl retains connections and performs its own liveness checks.
+struct XLiveAPI::HttpPool {
+  std::mutex mutex;
+  std::array<CURL*, 4> idle{};
+
+  ~HttpPool() {
+    for (auto handle : idle) {
+      if (handle) {
+        curl_easy_cleanup(handle);
+      }
+    }
+  }
+
+  CURL* Take() {
+    std::lock_guard<std::mutex> guard(mutex);
+    for (auto& slot : idle) {
+      if (slot) {
+        return std::exchange(slot, nullptr);
+      }
+    }
+    return nullptr;
+  }
+
+  bool Put(CURL* handle) {
+    std::lock_guard<std::mutex> guard(mutex);
+    for (auto& slot : idle) {
+      if (!slot) {
+        slot = handle;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  struct Request {
+    HttpPool* pool;
+    CURL* handle;
+    curl_slist* headers = nullptr;
+    bool completed = false;
+    bool trace;
+
+    Request(HttpPool* owner, const std::string& endpoint)
+        : pool(nullptr), handle(nullptr), trace(false) {
+      if (oc::active.load() &&
+          endpoint.starts_with("https://war.opencombas.org/")) {
+        trace = cvars::opencombas_log_performance;
+        if (cvars::opencombas_http_reuse) {
+          pool = owner;
+          handle = pool->Take();
+        }
+      }
+      if (!handle) {
+        handle = curl_easy_init();
+      }
+      if (handle && pool) {
+        curl_easy_setopt(handle, CURLOPT_MAXAGE_CONN, 60L);
+        curl_easy_setopt(handle, CURLOPT_MAXCONNECTS, 2L);
+      }
+    }
+    Request(const Request&) = delete;
+    Request& operator=(const Request&) = delete;
+    ~Request() {
+      if (handle) {
+        curl_easy_reset(handle);
+        if (!completed || !pool || !pool->Put(handle)) {
+          curl_easy_cleanup(handle);
+        }
+      }
+      curl_slist_free_all(headers);
+    }
+
+    bool JsonHeaders() {
+      for (const char* value : {"Content-Type: application/json",
+                                "Accept: application/json", "charset: utf-8"}) {
+        auto* next = curl_slist_append(headers, value);
+        if (!next) {
+          return false;
+        }
+        headers = next;
+      }
+      curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers);
+      return true;
+    }
+
+    CURLcode Perform(const char* method, const std::string& endpoint) {
+      CURLcode result = curl_easy_perform(handle);
+      completed = result == CURLE_OK;
+      if (trace) {
+        curl_off_t total = 0, dns = 0, tcp = 0, tls = 0, first = 0;
+        long connects = 0, status = 0;
+        curl_easy_getinfo(handle, CURLINFO_TOTAL_TIME_T, &total);
+        curl_easy_getinfo(handle, CURLINFO_NAMELOOKUP_TIME_T, &dns);
+        curl_easy_getinfo(handle, CURLINFO_CONNECT_TIME_T, &tcp);
+        curl_easy_getinfo(handle, CURLINFO_APPCONNECT_TIME_T, &tls);
+        curl_easy_getinfo(handle, CURLINFO_STARTTRANSFER_TIME_T, &first);
+        curl_easy_getinfo(handle, CURLINFO_NUM_CONNECTS, &connects);
+        curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status);
+        // Strip query strings and trailing slashes before classifying.
+        auto path = std::string_view(endpoint).substr(0, endpoint.find('?'));
+        while (path.ends_with('/')) {
+          path.remove_suffix(1);
+        }
+        const char* route = "other";
+        if (path.ends_with("/leave")) {
+          route = "leave";
+        } else if (path.ends_with("/join")) {
+          route = "join";
+        } else if (path.find("/sessions") != std::string_view::npos) {
+          route = "sessions";
+        } else if (path.find("/xstorage") != std::string_view::npos) {
+          route = "storage";
+        }
+        XELOGI(
+            "CH http {} {} status={} result={} new_connections={} "
+            "dns_ms={:.2f} tcp_ms={:.2f} tls_ms={:.2f} first_ms={:.2f} "
+            "total_ms={:.2f}",
+            method, route, status, int(result), connects, dns / 1000.0,
+            std::max<curl_off_t>(0, tcp - dns) / 1000.0,
+            std::max<curl_off_t>(0, tls - tcp) / 1000.0, first / 1000.0,
+            total / 1000.0);
+      }
+      return result;
+    }
+  };
+};
+
+XLiveAPI::XLiveAPI() : http_pool_(std::make_unique<HttpPool>()) {}
 
 XLiveAPI::~XLiveAPI() {
   StopGNS();
@@ -544,7 +682,8 @@ void XLiveAPI::CacheRemotePeerMac(uint32_t inaOnline, uint64_t mac) {
 std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::Get(std::string endpoint,
                                                       uint32_t timeout) {
   response_data chunk = {};
-  CURL* curl_handle = curl_easy_init();
+  HttpPool::Request request(http_pool_.get(), endpoint);
+  CURL* curl_handle = request.handle;
   CURLcode result;
 
   if (!curl_handle) {
@@ -556,12 +695,7 @@ std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::Get(std::string endpoint,
     XELOGI("{} Endpoint: {}", __func__, endpoint);
   }
 
-  curl_slist* headers = NULL;
-  headers = curl_slist_append(headers, "Content-Type: application/json");
-  headers = curl_slist_append(headers, "Accept: application/json");
-  headers = curl_slist_append(headers, "charset: utf-8");
-
-  if (headers == NULL) {
+  if (!request.JsonHeaders()) {
     return PraseResponse(chunk);
   }
 
@@ -571,12 +705,11 @@ std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::Get(std::string endpoint,
 
   curl_easy_setopt(curl_handle, CURLOPT_URL, endpoint.c_str());
   curl_easy_setopt(curl_handle, CURLOPT_CUSTOMREQUEST, "GET");
-  curl_easy_setopt(curl_handle, CURLOPT_HTTPHEADER, headers);
   curl_easy_setopt(curl_handle, CURLOPT_USERAGENT, "xenia");
   curl_easy_setopt(curl_handle, CURLOPT_WRITEFUNCTION, callback);
   curl_easy_setopt(curl_handle, CURLOPT_WRITEDATA, (void*)&chunk);
 
-  result = curl_easy_perform(curl_handle);
+  result = request.Perform("GET", endpoint);
 
   if (result != CURLE_OK) {
     XELOGE("XLiveAPI::Get: CURL Error Code: {}", static_cast<uint32_t>(result));
@@ -585,9 +718,6 @@ std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::Get(std::string endpoint,
 
   result =
       curl_easy_getinfo(curl_handle, CURLINFO_RESPONSE_CODE, &chunk.http_code);
-
-  curl_easy_cleanup(curl_handle);
-  curl_slist_free_all(headers);
 
   if (result == CURLE_OK &&
       (chunk.http_code == HTTP_STATUS_CODE::HTTP_OK ||
@@ -604,7 +734,8 @@ std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::Post(std::string endpoint,
                                                        const uint8_t* data,
                                                        size_t data_size) {
   response_data chunk = {};
-  CURL* curl_handle = curl_easy_init();
+  HttpPool::Request request(http_pool_.get(), endpoint);
+  CURL* curl_handle = request.handle;
   CURLcode result;
 
   if (GetInitState() == InitState::Failed) {
@@ -621,8 +752,6 @@ std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::Post(std::string endpoint,
     XELOGI("{} Endpoint: {}", __func__, endpoint);
   }
 
-  curl_slist* headers = NULL;
-
   curl_easy_setopt(curl_handle, CURLOPT_URL, endpoint.c_str());
   curl_easy_setopt(curl_handle, CURLOPT_CUSTOMREQUEST, "POST");
   curl_easy_setopt(curl_handle, CURLOPT_USERAGENT, "xenia");
@@ -631,23 +760,15 @@ std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::Post(std::string endpoint,
   if (data_size > 0) {
     curl_easy_setopt(curl_handle, CURLOPT_POSTFIELDSIZE_LARGE,
                      (curl_off_t)data_size);
-  } else {
-    headers = curl_slist_append(headers, "Content-Type: application/json");
-    headers = curl_slist_append(headers, "Accept: application/json");
-    headers = curl_slist_append(headers, "charset: utf-8");
-
-    if (headers == NULL) {
-      return PraseResponse(chunk);
-    }
-
-    curl_easy_setopt(curl_handle, CURLOPT_HTTPHEADER, headers);
+  } else if (!request.JsonHeaders()) {
+    return PraseResponse(chunk);
   }
 
   // FindPlayers, QoS, SessionSearch
   curl_easy_setopt(curl_handle, CURLOPT_WRITEDATA, (void*)&chunk);
   curl_easy_setopt(curl_handle, CURLOPT_WRITEFUNCTION, callback);
 
-  result = curl_easy_perform(curl_handle);
+  result = request.Perform("POST", endpoint);
 
   if (result != CURLE_OK) {
     XELOGE("XLiveAPI::Post: CURL Error Code: {}",
@@ -657,9 +778,6 @@ std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::Post(std::string endpoint,
 
   result =
       curl_easy_getinfo(curl_handle, CURLINFO_RESPONSE_CODE, &chunk.http_code);
-
-  curl_easy_cleanup(curl_handle);
-  curl_slist_free_all(headers);
 
   if (CURLE_OK == result && chunk.http_code == HTTP_STATUS_CODE::HTTP_CREATED) {
     return PraseResponse(chunk);
@@ -672,7 +790,8 @@ std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::Post(std::string endpoint,
 // Delete data from the server
 std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::Delete(std::string endpoint) {
   response_data chunk = {};
-  CURL* curl_handle = curl_easy_init();
+  HttpPool::Request request(http_pool_.get(), endpoint);
+  CURL* curl_handle = request.handle;
   CURLcode result;
 
   if (GetInitState() == InitState::Failed) {
@@ -689,18 +808,16 @@ std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::Delete(std::string endpoint) {
     XELOGI("{} Endpoint: {}", __func__, endpoint);
   }
 
-  struct curl_slist* headers = NULL;
-  headers = curl_slist_append(headers, "Content-Type: application/json");
-  headers = curl_slist_append(headers, "Accept: application/json");
-  headers = curl_slist_append(headers, "charset: utf-8");
+  if (!request.JsonHeaders()) {
+    return PraseResponse(chunk);
+  }
 
   curl_easy_setopt(curl_handle, CURLOPT_URL, endpoint.c_str());
 
   curl_easy_setopt(curl_handle, CURLOPT_CUSTOMREQUEST, "DELETE");
-  curl_easy_setopt(curl_handle, CURLOPT_HTTPHEADER, headers);
   curl_easy_setopt(curl_handle, CURLOPT_USERAGENT, "xenia");
 
-  result = curl_easy_perform(curl_handle);
+  result = request.Perform("DELETE", endpoint);
 
   if (result != CURLE_OK) {
     XELOGE("XLiveAPI::Delete: CURL Error Code: {}",
@@ -710,9 +827,6 @@ std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::Delete(std::string endpoint) {
 
   result =
       curl_easy_getinfo(curl_handle, CURLINFO_RESPONSE_CODE, &chunk.http_code);
-
-  curl_easy_cleanup(curl_handle);
-  curl_slist_free_all(headers);
 
   if (result == CURLE_OK && chunk.http_code == HTTP_STATUS_CODE::HTTP_OK) {
     return PraseResponse(chunk);
